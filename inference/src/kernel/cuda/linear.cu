@@ -3860,11 +3860,48 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // outputs stay bitwise with the two dispatches, which every other width and
     // type pair keeps byte for byte. A null handle is live; the fused call then
     // quantizes the token row once instead of once per matrix.
+    const bool emit_q8 =
+        up_q8 != nullptr &&
+        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
+        out_dim % kQ8BlockValues == 0;
+    // The secondary workspace is filled by the fused gate/up epilogue; stamp
+    // its handle so linear_residual consumes it through prepared_is_live.
+    const auto stamp_secondary = [&](Q4Activation* handle) {
+        handle->seq = seq;
+        handle->in_dim = out_dim;
+        handle->generation = advance_q8_secondary_generation();
+        handle->with_terms = false;
+        handle->secondary = true;
+    };
     if (seq == 1 && gate_type == kTypeQ4_0 && up_type == kTypeQ4_0 &&
         in_dim % Q4_0Block::kSize == 0 &&
         prepared_is_live(prepared, seq, in_dim)) {
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;
+        }
+        if (emit_q8) {
+            // The width-1 down-input q8 fill: the Rows=4 Tokens=1 tile's
+            // epilogue stages the swiglu rows per 32-row block (8 warps x 4
+            // rows = one q8 block, so a q8 block stays block-local) and warp
+            // 0's eight-lane quantizer writes the secondary workspace, so the
+            // down row skips its standalone quantize launch. The grid is
+            // out_dim/32 blocks (384 on the 9B), the same rows the tile's two
+            // multi-token launches cover. The gate/up rows, the SiluMul link
+            // and the q8 tree are the two dispatches' arithmetic, so the up
+            // values and the q8 bytes stay bitwise.
+            if (!ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) *
+                                               out_dim)) {
+                return Status::Error;
+            }
+            launch_q4_dp4a_gate_up_tile<1, kRowsPerWarp>(
+                gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
+                seq, out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
+                q8_secondary_workspace.scales);
+            if (cudaGetLastError() != cudaSuccess) return Status::Error;
+            stamp_secondary(up_q8);
+            plan::note(plan::Arm::Default);
+            plan::note(plan::Arm::Default);
+            return finish_launch();
         }
         launch_q4_dp4a_gate_up(gate_weight, up_weight, q8_workspace.values,
                                q8_workspace.scales, out_dim, in_dim, gate_y,
@@ -3876,10 +3913,6 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         plan::note(plan::Arm::Default);
         return finish_launch();
     }
-    const bool emit_q8 =
-        up_q8 != nullptr &&
-        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
-        out_dim % kQ8BlockValues == 0;
     // The width-2 decode batch fuses the two Rows=4 Tokens=2 dp4a full-tile
     // dispatches and the down-input quantizer into one sequential two-pass
     // launch at a three-block bound (80 registers): pass one scores gate into
@@ -3901,11 +3934,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
             out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
             q8_secondary_workspace.scales);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
-        up_q8->seq = seq;
-        up_q8->in_dim = out_dim;
-        up_q8->generation = advance_q8_secondary_generation();
-        up_q8->with_terms = false;
-        up_q8->secondary = true;
+        stamp_secondary(up_q8);
         plan::note(plan::Arm::Default);
         plan::note(plan::Arm::Default);
         return finish_launch();
@@ -3942,13 +3971,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                 emit_q8 ? q8_secondary_workspace.scales : nullptr);
         }
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
-        if (emit_q8) {
-            up_q8->seq = seq;
-            up_q8->in_dim = out_dim;
-            up_q8->generation = advance_q8_secondary_generation();
-            up_q8->with_terms = false;
-            up_q8->secondary = true;
-        }
+        if (emit_q8) stamp_secondary(up_q8);
         // The fused call serves both rows; keep the per-row counters aligned
         // with the two dispatches it replaces.
         plan::note(plan::Arm::Default);
@@ -3976,11 +3999,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
             out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
             q8_secondary_workspace.scales);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
-        up_q8->seq = seq;
-        up_q8->in_dim = out_dim;
-        up_q8->generation = advance_q8_secondary_generation();
-        up_q8->with_terms = false;
-        up_q8->secondary = true;
+        stamp_secondary(up_q8);
         plan::note(plan::Arm::Default);
         plan::note(plan::Arm::Default);
         return finish_launch();

@@ -4216,7 +4216,7 @@ void check_mlp_fused_down_q8() {
                                         instinct::kernel::kTypeQ4_1};
     const char* down_names[2] = {"q4_0", "q4_1"};
 
-    for (const int width : {2, 3, 4, 8}) {
+    for (const int width : {1, 2, 3, 4, 8}) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(width) * kIn, 9, 4, 17);
         const auto residual = instinct::test::pattern(
@@ -4372,6 +4372,70 @@ void check_mlp_fused_down_q8() {
                 CHECK(scales_ok);
             }
         }
+    }
+
+    // The emit_q8 guard exits at width 1: an out_dim that is not a whole 32-row
+    // q8 block multiple (48) or a non-quantizing down type (-1) keeps the
+    // one-row gate/up kernel, writes the f32 up row, and leaves the handle
+    // empty so the down row quantizes inline.
+    {
+        constexpr int kGuardOut = 48;
+        const auto guard_gate = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kGuardOut) * kIn);
+        const auto guard_up = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kGuardOut) * kIn, 3);
+        const auto guard_x = instinct::test::pattern(kIn, 9, 4, 17);
+        instinct::test::DeviceBuffer device_gate;
+        instinct::test::DeviceBuffer device_up;
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_up_fused;
+        instinct::test::DeviceBuffer device_up_ref;
+        CHECK(device_gate.allocate(guard_gate.size()));
+        CHECK(device_gate.upload(guard_gate.data(), guard_gate.size()));
+        CHECK(device_up.allocate(guard_up.size()));
+        CHECK(device_up.upload(guard_up.data(), guard_up.size()));
+        CHECK(device_x.allocate(guard_x.size() * sizeof(float)));
+        CHECK(device_x.upload(guard_x.data(), guard_x.size() * sizeof(float)));
+        CHECK(device_up_fused.allocate(static_cast<std::size_t>(kFfn) *
+                                       sizeof(float)));
+        CHECK(device_up_ref.allocate(static_cast<std::size_t>(kFfn) *
+                                     sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        auto* up_fused = static_cast<float*>(device_up_fused.data());
+        auto* up_ref = static_cast<float*>(device_up_ref.data());
+        // (1) out_dim 48 (not a 32-row q8 block multiple) with a Q4_0 down.
+        Q4Activation guard_q8;
+        CHECK(instinct::kernel::cuda::linear_gate_up(
+                  device_gate.data(), device_up.data(), instinct::test::kQ4_0,
+                  instinct::test::kQ4_0, x_ptr, 1, kGuardOut, kIn, nullptr,
+                  up_fused, nullptr, nullptr, instinct::test::kQ4_0, nullptr,
+                  &guard_q8) == Status::Ok);
+        CHECK(guard_q8.generation == 0);
+        CHECK(instinct::kernel::cuda::linear(
+                  device_gate.data(), instinct::test::kQ4_0, x_ptr, 1, kGuardOut,
+                  kIn, up_ref, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_silu_mul(
+                  device_up.data(), instinct::test::kQ4_0, x_ptr, 1, kGuardOut,
+                  kIn, up_ref, up_ref, nullptr) == Status::Ok);
+        std::vector<float> fused_up(kGuardOut);
+        std::vector<float> ref_up(kGuardOut);
+        CHECK(device_up_fused.download(fused_up.data(),
+                                       kGuardOut * sizeof(float)));
+        CHECK(device_up_ref.download(ref_up.data(), kGuardOut * sizeof(float)));
+        const bool up_ok =
+            std::memcmp(fused_up.data(), ref_up.data(),
+                        kGuardOut * sizeof(float)) == 0;
+        // (2) A non-quantizing down type (-1) at width 1 on a valid out_dim.
+        Q4Activation nq_q8;
+        CHECK(instinct::kernel::cuda::linear_gate_up(
+                  gate_ptr, up_ptr, instinct::test::kQ4_0,
+                  instinct::test::kQ4_0, x_ptr, 1, kFfn, kIn, nullptr, up_fused,
+                  nullptr, nullptr, -1, nullptr, &nq_q8) == Status::Ok);
+        CHECK(nq_q8.generation == 0);
+        std::printf("mlp fused down q8 guard exits (out_dim=48, down_type=-1): "
+                    "up=%s handle=empty\n",
+                    up_ok ? "bitwise" : "DIFF");
+        CHECK(up_ok);
     }
 }
 
