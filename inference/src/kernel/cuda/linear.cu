@@ -1413,11 +1413,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
 // width-2/4/8 emit_q8 paths run, at a two-block (128-register) launch bound.
 // With the two-lane Q4_0 unit the wide decode body doubled the loop's live
 // registers: UnitUnroll 4 pushed the kernel to the 128-register cap and slowed
-// the decode window by 1.7 ms; UnitUnroll 2 keeps it at 96 registers and
-// faster for both decode and prefill. One accumulator set is live per pass
-// (gate, then up); the per-row arithmetic order, the reduce-scatter tree and
-// the eight-lane q8 tree are the tile's, so the up values and the secondary
-// q8 bytes stay bitwise.
+// the decode window by 1.7 ms; UnitUnroll 2 keeps it at 96 registers (120 with
+// the row pointer walk below, still inside the two-block bound) and faster for
+// both decode and prefill. The width-8 form's row pointer walk
+// (WalkRowPointers, c5cd828) replaces the per-unit indexed address here too:
+// row_ptr[kRows] is set once per pass and stepped by kUnits*kBytes. One
+// accumulator set is live per pass (gate, then up); the per-row arithmetic
+// order, the reduce-scatter tree and the eight-lane q8 tree are the tile's,
+// so the up values and the secondary q8 bytes stay bitwise.
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_full1_kernel(
         const std::uint8_t* __restrict__ gate_weight,
@@ -1427,7 +1430,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float* __restrict__ up_y, int8_t* __restrict__ q8_out,
         float* __restrict__ q8_scales_out) {
     chain_wait();
-    linear_q4_dp4a_gate_up_sequential_body<1, 2, false>(
+    linear_q4_dp4a_gate_up_sequential_body<1, 2, true>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
