@@ -1706,6 +1706,18 @@ flag dependency、finite/single-sample范围、timing不含future samples和失�
 完整scripts/raw/log/frozen binaries/build stamps/CMakeCache/sourcepatch/analysis/review在
 `var/cache-retention/m9-deadline/`。capacity仿真24G，compute/bandwidth仍为H800。
 
+随后补healthy finite-deadline control：同一capacity/context/共享拓扑/128output，只把source
+ deadline改为90s；A/B两侧都ALIGNED ON，只有DEADLINE flag不同。两侧均10completed、
+0cancelled/failed，三条请求完整128tokens与各自post-serial及跨binary逐条一致，cache
+ origins16K/24K/24K，dedup_waits2、deadline_rejects0、capacity_waits0；queue accounting
+误差≤0.000333ms，active/queue_depth0，无contamination。group makespan52124.600→
+52165.248ms（+0.08%），单pair仅作nonrejection/correctness control，不声称healthy
+ performance改善、统计等价或全局无回归。raw/script/log及独立cross-binary核对在同目录
+`healthy/`、`healthy.py`、`healthy-analysis.json`。这一组使用此前相同frozen binaries，
+不把已clean stamp重建的server冒称重新测过。docs-only follow-up commit前再次执行
+manual `/simplify` fallback review，确认数字对应完整raw且没有扩大实验范围。
+
+
 
 ## OPEN
 
