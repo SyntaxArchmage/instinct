@@ -1368,13 +1368,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
 }
 
 // The width-1 sequential two-pass gate/up/q8 fusion: the same body the
-// width-2/4/8 emit_q8 paths run, at the three-block (80-register) bound of the
-// width-4 sequential tile, so the 384-block grid runs 2.78 waves at 138 slots
-// instead of the 127-register simultaneous tile's 4.17 waves at 92. One
-// accumulator set is live per pass (gate, then up); the per-row arithmetic
-// order, the reduce-scatter tree and the eight-lane q8 tree are the tile's, so
-// the up values and the secondary q8 bytes stay bitwise.
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
+// width-2/4/8 emit_q8 paths run, at a two-block (128-register) launch bound so
+// the unit loop runs four units in flight (UnitUnroll 4): the width-2 full2
+// tile measured its own two-deep -> four-deep move at this bound as -4.1% /
+// -4.9%, and the width-1 kernel's stall mix is long_scoreboard-dominant with
+// the two-deep loop. One accumulator set is live per pass (gate, then up); the
+// per-row arithmetic order, the reduce-scatter tree and the eight-lane q8 tree
+// are the tile's, so the up values and the secondary q8 bytes stay bitwise.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_full1_kernel(
         const std::uint8_t* __restrict__ gate_weight,
         const std::uint8_t* __restrict__ up_weight,
@@ -1383,7 +1384,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
         float* __restrict__ up_y, int8_t* __restrict__ q8_out,
         float* __restrict__ q8_scales_out) {
     chain_wait();
-    linear_q4_dp4a_gate_up_sequential_body<1, 2, false>(
+    linear_q4_dp4a_gate_up_sequential_body<1, 4, false>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
