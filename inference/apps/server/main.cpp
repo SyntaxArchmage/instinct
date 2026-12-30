@@ -1559,6 +1559,9 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     std::unordered_map<int, std::vector<std::int32_t>> inflight;
     std::list<WaitingTask> waiting;
     std::size_t dedup_waits = 0;  // requests that waited for an in-flight prefill
+#ifdef INSTINCT_DEDUP_DEADLINE
+    std::size_t dedup_deadline_rejects = 0;
+#endif
     std::vector<DeferredTask> ready;
 
     // The in-flight prefill `id` is over (its entry is stored, or it ended): the
@@ -1952,6 +1955,28 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                 if (driver.prefill_progress(id) >= overlap) continue;
                 need = overlap;
             }
+#ifdef INSTINCT_DEDUP_DEADLINE
+            if (align_checkpoint && need != std::numeric_limits<int>::max()) {
+                const auto source = live.find(id);
+                const auto observation = driver.prefill_observation(id);
+                if (source != live.end() && source->second.samples == 1 &&
+                    source->second.deadline && observation &&
+                    observation->fresh_tokens >= 128 && observation->elapsed_ns > 0) {
+                    const double remaining_ns = std::chrono::duration<double, std::nano>(
+                        *source->second.deadline - TaskClock::now()).count();
+                    // Optimistic fourfold speedup tolerates cold first chunks.
+                    // This is a scoped rejection heuristic, not a latency bound:
+                    // unobserved sources and unlimited deadlines keep the old policy.
+                    const double optimistic_ns = (need - observation->position) *
+                        (static_cast<double>(observation->elapsed_ns) /
+                         observation->fresh_tokens) / 4.0;
+                    if (optimistic_ns > remaining_ns) {
+                        ++dedup_deadline_rejects;
+                        continue;
+                    }
+                }
+            }
+#endif
             best_overlap = overlap;
             best_id = id;
             best_need = need;
@@ -2157,6 +2182,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     if (options.pending_dedup || options.semantic_pin) {
         std::fprintf(stderr, "instinct-server: cache: dedup_waits=%zu pin_overrides=%zu\n",
                      dedup_waits, cache.pins_overridden());
+#ifdef INSTINCT_DEDUP_DEADLINE
+        std::fprintf(stderr, "instinct-server: dedup_deadline_rejects=%zu\n",
+                     dedup_deadline_rejects);
+#endif
     }
 #ifdef INSTINCT_KV_ADMISSION
     if (device_pool_blocks > 0) {

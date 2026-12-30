@@ -1603,13 +1603,117 @@ frozen binaries/build stamps/CMakeCache/sourcepatch及review在
 
 
 
+
+## M9 source deadline/re-defer 与成功 prefill cost profile（2026-12-30）
+
+使用 clean `97221be`，GPU1 UUID Guard，cap24564MiB、576blocks/73728tokens、
+block128、reserve3584MiB、host524288、entries32、maxconcurrency3；4×32K setup
+共享16K/private16K，随后3条32K fork共享8193 fresh/private8191。只测同一capacity/context
+点；entries32让source checkpoints不因entry数量被提前淘汰，属于synthetic mechanism
+workload。capacity仿真24G，compute/bandwidth仍为H800。
+
+source设置1s deadline、三条请求均请求128output。source在1054.565ms cancelled，0tokens；
+两个waiters完整128tokens逐条匹配post-serial references，cache origins24576/16384，
+fresh8192/16384。dedup_waits3证明两个waiters先等source，source取消后其中一个又等
+恢复的waiter；capacity_waits0。phase queue counter与responses之和误差−0.000525ms，
+final8completed/1cancelled/0failed，active/queue_depth0，无contamination。
+source cancelled response的cache_n/prompt_n都是0，不能据此推断它实际没有forward。
+39.436s group wall不是性能对比；此case只覆盖source deadline与re-defer，没有覆盖
+executor exception、ready-slot滞留或immediate expiry。无需runtime fix。
+raw/script/log在`var/cache-retention/m9-abort/`。
+
+随后在相同point独立采集candidate-only diagnostic，8output，SHARED/PREFIX/ALIGNED/
+CANCEL ON、pending_dedup true；它与128output correctness及此前unprofiled A/B分开。
+临时记录每次成功prefill、acquire、checkpoint和blocker decision；source和binary被冻结，
+profile完成后临时代码全部恢复、clean server重建成功。一次log-string escaping导致build
+失败，修正后才运行GPU，失败build log保留。
+
+10次acquire对应4setup+3group+3post-serial，全部成功。以cache_n及prefill_ns+acquire_ns
+唯一匹配并发response；每条fresh rows之和等于prompt_n，所有call从cache_n连续到32768，
+包含最后一次成功prefill，prompt_ms reconstruction最大误差0.000447ms。全部tokens、
+queue/accounting gates通过，10completed/0failed，dedup_waits2、capacity_waits0。
+
+| group successful 128-row calls | value |
+|---|---|
+| count / total | 256 / 49826.856ms |
+| 16–20K steady median | 141.438ms（30calls） |
+| 20–24K steady median | 165.849ms（32calls） |
+| 24–28K steady median | 190.284ms（96calls） |
+| 28–32K steady median | 214.303ms（93calls） |
+| group acquire total | 4.449ms |
+| requested24K checkpoint make/clone/store/total | 0.492/0.491/3.624/4.606ms |
+
+两次decision都在source origin16384/progress16512，选择compatible checkpoint24576：
+已观测fresh128，首call400.948ms；仅用decision之前的observation外推8064remaining，
+预测25.260s，实际随后successful model calls9.782s。首chunk污染使预测高估约2.58倍，
+不能把全程median或未来calls拿来冒称online预测。checkpoint仅4.606ms，不是本case
+约10s等待的主因。group wall50000.570ms；各sequence reported decode_ms之和393.683ms
+不是batch wall，不从中推导总延迟或把profiled wall当作unprofiled性能。
+
+实际pressure：working tree超过pool，evicted323/sources9/hits1664；本profile restored0、
+host demotions/promotions0，不能宣称测到restore bottleneck。结果支持针对有限source
+ deadline的保守reject实验；不证明完整worth-wait模型或真实Owner workload。
+原始profile/frozen binary/build stamps/patch、逐call匹配与decision分析在
+`var/cache-retention/m9-rate/`。
+
+
+
+## M9 measured source deadline rejection prototype（2026-12-30）
+
+新增default OFF `INSTINCT_DEDUP_DEADLINE`，requires ALIGNED（继承CUDA/CANCEL/
+KV_ADMISSION）。仅foreground paged128、exact reuse、compatible finite checkpoint、
+single-sample source有deadline且已经成功prefill≥128fresh tokens时使用。read-only driver
+observation取当前sample的position/fresh_tokens/prefill_ns，排除adopted prefix、acquire、
+checkpoint及失败call；sample rollover归零，结束/cancel后无observation。
+
+估算remaining_tokens×observed_ns/fresh_tokens，以4倍乐观加速余量容忍首chunk污染；
+即便如此仍超过source剩余deadline，就跳过该source，让请求正常admit或选择其它source。
+四倍来自前述profile发现的首chunk高估，不是统计confidence bound；没有跨request历史、
+context曲线拟合或完整scheduler cost model。不改变source cancel策略，不强制取消source。
+
+与clean97221be baseline做同一24G/73728pool、相同4×32K setup/3forks/128output/source1s
+ deadline、entries32/max3、pendingON的A/B及reverse order。两侧其余flags/kernel相同。
+每侧每轮8completed/1cancelled/0failed，两个waiters完整128tokens与post-serial、跨binary
+逐条一致，cache origins16K/24K，waiters fresh总量24576不变。全部queue accounting误差
+≤0.000483ms，active/queue_depth0，capacity_waits0，无contamination。
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| group makespan | 39471.103→39106.305ms（−0.92%） | 39587.783→39165.873ms（−1.07%） |
+| mean waiter wall | 39443.469→39078.864ms（−0.92%） | 39561.242→39138.736ms（−1.07%） |
+| mean all-request wall | 26648.686→26492.003ms（−0.59%） | 26727.859→26531.084ms（−0.74%） |
+| source wall | 1059.119→1318.282ms（+24.47%） | 1061.092→1315.779ms（+24.00%） |
+| source charged prompt | 1054.430→658.074ms（−37.59%） | 1058.073→657.073ms（−37.90%） |
+| dedup_waits / deadline rejects | 3/0→1/1 | 相同 |
+
+收益约365/422ms，与source少做约396/401ms model work相符；waiter prompt总时间变化
++0.06%/−0.05%，不是靠更少waiter tokens或更快kernel。第一个waiter更早独立prefill，
+第二个直接等新source；candidate source自己在下一次scheduler轮询才cancel，wall反而
+增加约255ms。明确保留这个代价，不把cancelled response prompt_n0当作实际0work。
+此prototype只保留这个synthetic cancellation workload的两轮正向makespan/waiter结果；
+收益小，无统计置信区间，且source deadline overshoot更大，不做standard tier/global
+promotion。完整worth-wait与deadline/fairness policy仍OPEN。
+
+首轮harness错误要求rejects恰好2，实际1，因为第二个waiter已找到新source，旧source
+不再成为best候选；runtime及其它gates没有失败。保留`run-v1.py`和失败launch.log，
+修正diagnostic期望为1..2后reverse通过；独立`analyze.py`从raw与server log重新核对
+两轮全部correctness/queue/work量/cross-binary gates，未覆写首轮raw冒称原脚本通过。
+
+12项frontend/scheduler checks通过；observation tests覆盖cached prefix排除、成功chunk
+累积、completed/cancelled/unknown不可查询及group sample rollover。commit前无callable
+`/simplify`，执行manual fallback review：修正test的unchecked optional，确认单机制、
+flag dependency、finite/single-sample范围、timing不含future samples和失败call，无新依赖。
+完整scripts/raw/log/frozen binaries/build stamps/CMakeCache/sourcepatch/analysis/review在
+`var/cache-retention/m9-deadline/`。capacity仿真24G，compute/bandwidth仍为H800。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
-- M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；其它grid/modes、slot滞留/re-defer/source abort和online worth-wait仍待验证。
+- M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；source deadline/re-defer在128output通过；measured deadline reject同点makespan约−1%，source wall约+24%，default OFF prototype。其它grid/modes、slot滞留/driver exception、full online worth-wait仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
