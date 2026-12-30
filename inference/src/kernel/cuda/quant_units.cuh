@@ -246,6 +246,41 @@ struct Q5_KBlock {
                minimum_scale * static_cast<float>(minimum);
     }
 
+    // Two-lane unit mapping: lane `half` (0 or 1) owns qs bytes 8*half..8*half+7
+    // as two aligned 32-bit words per region and the 5-bit values become four
+    // packed int8 words (p0..p3) in the order the two-lane activation loads use.
+    // Each region's adjacent words sit at an 8-byte-aligned address (176-byte
+    // block stride and offsets 16/32/48 + 8*half + 16*k), so one 64-bit load
+    // covers a pair and splits into the same two words; the values, masks and
+    // shifts are the four 32-bit loads' (bitwise).
+    __device__ static void lane_int8_words(const std::uint8_t* block, int qoff,
+                                           int group, int nibble_shift,
+                                           int (&out)[4]) {
+        const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
+        const std::uint64_t ql_low =
+            *reinterpret_cast<const std::uint64_t*>(ql + qoff);
+        const std::uint64_t ql_hi =
+            *reinterpret_cast<const std::uint64_t*>(ql + 16 + qoff);
+        const std::uint64_t qh_low =
+            *reinterpret_cast<const std::uint64_t*>(block + 16 + qoff);
+        const std::uint64_t qh_hi =
+            *reinterpret_cast<const std::uint64_t*>(block + 32 + qoff);
+        const auto low_word = [](std::uint64_t pair) {
+            return static_cast<std::uint32_t>(pair);
+        };
+        const auto high_word = [](std::uint64_t pair) {
+            return static_cast<std::uint32_t>(pair >> 32);
+        };
+        const auto pack = [&](std::uint32_t ql_word, std::uint32_t qh_word) {
+            return static_cast<int>((ql_word >> nibble_shift) & 0x0F0F0F0Fu) |
+                   static_cast<int>(((qh_word >> group) & 0x01010101u) << 4);
+        };
+        out[0] = pack(low_word(ql_low), low_word(qh_low));
+        out[1] = pack(low_word(ql_hi), low_word(qh_hi));
+        out[2] = pack(high_word(ql_low), high_word(qh_low));
+        out[3] = pack(high_word(ql_hi), high_word(qh_hi));
+    }
+
 };
 
 struct Q6_KBlock {

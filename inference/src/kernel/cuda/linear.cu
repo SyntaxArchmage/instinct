@@ -1741,35 +1741,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, MinBlocks)
                 ((top_byte >> 4) & top_mask));
             alpha[r] = dm.x * static_cast<float>(scale);
             beta[r] = dm.y * static_cast<float>(minimum);
-            const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
-            const std::uint32_t ql_low0 =
-                *reinterpret_cast<const std::uint32_t*>(ql + qoff);
-            const std::uint32_t ql_low1 =
-                *reinterpret_cast<const std::uint32_t*>(ql + qoff + 4);
-            const std::uint32_t ql_hi0 =
-                *reinterpret_cast<const std::uint32_t*>(ql + 16 + qoff);
-            const std::uint32_t ql_hi1 =
-                *reinterpret_cast<const std::uint32_t*>(ql + 20 + qoff);
-            const std::uint32_t qh_low0 =
-                *reinterpret_cast<const std::uint32_t*>(block + 16 + qoff);
-            const std::uint32_t qh_low1 =
-                *reinterpret_cast<const std::uint32_t*>(block + 20 + qoff);
-            const std::uint32_t qh_hi0 =
-                *reinterpret_cast<const std::uint32_t*>(block + 32 + qoff);
-            const std::uint32_t qh_hi1 =
-                *reinterpret_cast<const std::uint32_t*>(block + 36 + qoff);
-            p[r][0] =
-                static_cast<int>((ql_low0 >> nibble_shift) & 0x0F0F0F0Fu) |
-                static_cast<int>(((qh_low0 >> group) & 0x01010101u) << 4);
-            p[r][1] =
-                static_cast<int>((ql_hi0 >> nibble_shift) & 0x0F0F0F0Fu) |
-                static_cast<int>(((qh_hi0 >> group) & 0x01010101u) << 4);
-            p[r][2] =
-                static_cast<int>((ql_low1 >> nibble_shift) & 0x0F0F0F0Fu) |
-                static_cast<int>(((qh_low1 >> group) & 0x01010101u) << 4);
-            p[r][3] =
-                static_cast<int>((ql_hi1 >> nibble_shift) & 0x0F0F0F0Fu) |
-                static_cast<int>(((qh_hi1 >> group) & 0x01010101u) << 4);
+            // The eight ql/qh word loads of the one-row loop collapse into
+            // four 8-byte-aligned 64-bit loads with the same packed words.
+            Q5_KBlock::lane_int8_words(block, qoff, group, nibble_shift,
+                                       p[r]);
         }
         const std::size_t act_off =
             act_base + static_cast<std::size_t>(b) * Q5_KBlock::kSize;
