@@ -147,20 +147,17 @@ __device__ __forceinline__ float sum4(const float (&values)[kChunks][kColumns],
     return (values[0][lane] + values[2][lane]) + (values[1][lane] + values[3][lane]);
 }
 
-// The C=2 chunked delta rule (WY form), for the resident cached path only: a
-// pair of tokens is evaluated from the pair's carried state without waiting for
-// its first token, so the two barrier pairs per token become one barrier pair
-// per pair. With P_1 = d_0, P_2 = d_0 d_1 and v-hat_t = v_t / P_t:
-//   a = k_0 . k_1;  b_t = beta_t (v-hat_t - S0^T k_t);  g_0 = b_0;
-//   g_1 = b_1 - beta_1 a g_0;  out_t = (P_t / sqrt(K)) (S0^T q_t +
-//   (k_0 . q_t) g_0 + [t = 1] (k_1 . q_1) g_1);
-//   S_2 = P_2 (S0 + k_0 g_0^T + k_1 g_1^T).
-// The eight block reductions share one barrier; the per-column substitution is
-// closed form, so no solve is needed at C = 2. Every quantity is derived from
-// the same per-cell sums the serial path uses, so the only difference is the
-// floating-point association of the state advance. Four of the eight sums are
-// the state-side dots S0^T k_t / S0^T q_t and belong to one column group; the
-// other four are dots of two k/q rows, identical for every column, so the block
+// C=2 evaluates a pair from its carried state with one barrier pair. Use the
+// unscaled update u_t = P_t*g_t, where P_t is the cumulative decay, to avoid
+// dividing v_t by a tiny or underflowed P_t. With a = k_0.k_1:
+//   u_0 = beta_0 (v_0 - d_0 S0^T k_0);
+//   u_1 = beta_1 (v_1 - d_0 d_1 S0^T k_1 - d_1 a u_0);
+//   S_1 = d_0 S0 + k_0 u_0^T; S_2 = d_1 S_1 + k_1 u_1^T;
+//   out_t = S_{t+1}^T q_t / sqrt(K).
+// Relative decays use products without inverse cumulative decay. State and
+// scratch remain FP32; the association of the state advance changes. Four of
+// the eight sums are state-side dots S0^T k_t / S0^T q_t and belong to one column
+// group. The other four are k/q row dots shared by every column, so the block
 // computes them once (see kScanGroups).
 __device__ __forceinline__ void scan_pairs(
     float (&cells)[kCachedCells], std::size_t row_base, const float* q,
@@ -246,20 +243,20 @@ __device__ __forceinline__ void scan_pairs(
         }
         const float beta0 = beta[row0 * heads + head];
         const float beta1 = beta[row1 * heads + head];
-        const float b0 = beta0 * (v[v0] / p1 - column_sums[0]);
-        const float b1 = beta1 * (v[v1] / p2 - column_sums[1]);
-        const float g0 = b0;
-        const float g1 = b1 - beta1 * coeff_sums[0] * g0;
+        const float b0 = beta0 * (v[v0] - p1 * column_sums[0]);
+        const float b1 = beta1 * (v[v1] - p2 * column_sums[1]);
+        const float u0 = b0;
+        const float u1 = b1 - beta1 * (d1 * coeff_sums[0] * u0);
         out[row0 * out_stride + static_cast<std::size_t>(head) * value_dim +
-            column] = (p1 * scale) * (column_sums[2] + coeff_sums[1] * g0);
+            column] = scale * (p1 * column_sums[2] + coeff_sums[1] * u0);
         out[row1 * out_stride + static_cast<std::size_t>(head) * value_dim +
-            column] = (p2 * scale) * (column_sums[3] + coeff_sums[2] * g0 +
-                                      coeff_sums[3] * g1);
+            column] = scale * (p2 * column_sums[3] + d1 * coeff_sums[2] * u0 +
+                               coeff_sums[3] * u1);
 #pragma unroll
         for (int i = 0; i < kCachedCells; ++i) {
             const float k0 = k[qk0 + begin + i];
             const float k1 = k[qk1 + begin + i];
-            cells[i] = p2 * (cells[i] + k0 * g0 + k1 * g1);
+            cells[i] = p2 * cells[i] + d1 * k0 * u0 + k1 * u1;
         }
         __syncthreads();
         t += 2;
@@ -336,29 +333,20 @@ __device__ __forceinline__ void stage_chunk_async(
     }
 }
 
-// The C=4 chunked delta rule, the resident cached path's outer step: a quad of
-// tokens is evaluated from the quad's carried state, so the block reduction runs
-// once per quad instead of once per token. With P_t = d_0 ... d_t (the cumulative
-// decay) and v-hat_t = v_t / P_t the normalised state obeys the decay-free delta
-// rule, so the quad solves one 4x4 unit-lower-triangular system in closed form:
-//   b_t = beta_t (v-hat_t - S0^T k_t);  g_0 = b_0;
-//   g_1 = b_1 - beta_1 a_01 g_0;
-//   g_2 = b_2 - beta_2 (a_02 g_0 + a_12 g_1);
-//   g_3 = b_3 - beta_3 (a_03 g_0 + a_13 g_1 + a_23 g_2);
-// with a_st = k_s . k_t, and then
-//   out_t = (P_t / sqrt(K)) (S0^T q_t + sum_{s<=t} (k_s . q_t) g_s),
-//   S_4   = P_3 (S0 + sum_t k_t g_t^T).
-// Folding q_t into the running cell value c_i = S0_i + sum_{s<=t} k_s,i g_s gives
-// out_t = (P_t / sqrt(K)) sum_i q_t,i c_i, so one per-cell pass produces the four
-// outputs and the new state together: ten reductions (the four S0^T k_t and the
-// six a_st) before it, four per-chunk output sums after it, and two barriers per
-// quad where C = 2 needed four. All arithmetic is derived from the same per-cell
-// sums as the serial path; only the association of the state advance differs.
-// Six of the ten are dots of two key rows, so they are the same for every column
-// of the block: the block's publishing group computes them once and every column
-// group reads them back (see kScanGroups).
-// Returns the number of tokens consumed (a multiple of four) so the caller hands
-// a 2/3-token remainder to scan_pairs and its serial tail.
+// C=4 evaluates a quad from its carried state, sharing the block reductions.
+// Let P_t = d_0 ... d_t and R_st = d_{s+1} ... d_t. The unscaled updates solve
+// the same delta rule without the numerically unsafe normalization v_t/P_t:
+//   b_t = beta_t (v_t - P_t S0^T k_t);
+//   u_t = b_t - beta_t sum_{s<t} R_st (k_s.k_t) u_s;
+//   S_{t+1} = d_t S_t + k_t u_t^T;
+//   out_t = S_{t+1}^T q_t / sqrt(K).
+// R_st are bounded products for nonpositive gates; no cumulative decay is
+// inverted. A single per-cell pass produces the outputs and new FP32 state.
+// Ten reductions (four S0^T k_t and six k_s.k_t) precede it, four per-chunk
+// output sums follow it, and the quad uses two barriers where C=2 uses four.
+// Six reductions are key-row dots identical for every column, so the publishing
+// group computes them once and every column group reads them (see kScanGroups).
+// Returns a multiple of four; scan_pairs and its serial tail handle 2/3 tokens.
 __device__ __forceinline__ int scan_quads(
     float (&cells)[kCachedCells], std::size_t row_base, const float* q,
     const float* k, const float* v, const float* gate,
@@ -486,17 +474,19 @@ __device__ __forceinline__ int scan_quads(
         const float beta2 = scalars[6];
         const float beta3 = scalars[7];
         const float* const vtile = tile + kStageV * kColumns;
-        const float b0 = beta0 * (vtile[lane] / p1 - column_sums[0]);
-        const float b1 = beta1 * (vtile[kColumns + lane] / p2 - column_sums[1]);
+        const float b0 = beta0 * (vtile[lane] - p1 * column_sums[0]);
+        const float b1 = beta1 * (vtile[kColumns + lane] - p2 * column_sums[1]);
         const float b2 =
-            beta2 * (vtile[2 * kColumns + lane] / p3 - column_sums[2]);
+            beta2 * (vtile[2 * kColumns + lane] - p3 * column_sums[2]);
         const float b3 =
-            beta3 * (vtile[3 * kColumns + lane] / p4 - column_sums[3]);
-        const float g0 = b0;
-        const float g1 = b1 - beta1 * coeff_sums[0] * g0;
-        const float g2 = b2 - beta2 * (coeff_sums[1] * g0 + coeff_sums[3] * g1);
-        const float g3 = b3 - beta3 * (coeff_sums[2] * g0 + coeff_sums[4] * g1 +
-                                       coeff_sums[5] * g2);
+            beta3 * (vtile[3 * kColumns + lane] - p4 * column_sums[3]);
+        const float u0 = b0;
+        const float u1 = b1 - beta1 * (d1 * coeff_sums[0] * u0);
+        const float u2 = b2 - beta2 * (d1 * d2 * coeff_sums[1] * u0 +
+                                       d2 * coeff_sums[3] * u1);
+        const float u3 = b3 - beta3 * (d1 * d2 * d3 * coeff_sums[2] * u0 +
+                                       d2 * d3 * coeff_sums[4] * u1 +
+                                       d3 * coeff_sums[5] * u2);
         float out0 = 0.0f;
         float out1 = 0.0f;
         float out2 = 0.0f;
@@ -504,15 +494,15 @@ __device__ __forceinline__ int scan_quads(
 #pragma unroll
         for (int i = 0; i < kCachedCells; ++i) {
             float cell = cells[i];
-            cell += tile[i] * g0;
+            cell = d0 * cell + tile[i] * u0;
             out0 += tile[kStageQ * kColumns + i] * cell;
-            cell += tile[kColumns + i] * g1;
+            cell = d1 * cell + tile[kColumns + i] * u1;
             out1 += tile[(kStageQ + 1) * kColumns + i] * cell;
-            cell += tile[2 * kColumns + i] * g2;
+            cell = d2 * cell + tile[2 * kColumns + i] * u2;
             out2 += tile[(kStageQ + 2) * kColumns + i] * cell;
-            cell += tile[3 * kColumns + i] * g3;
+            cell = d3 * cell + tile[3 * kColumns + i] * u3;
             out3 += tile[(kStageQ + 3) * kColumns + i] * cell;
-            cells[i] = p4 * cell;
+            cells[i] = cell;
         }
         outputs[0][group][chunk][lane] = out0;
         outputs[1][group][chunk][lane] = out1;
@@ -521,10 +511,10 @@ __device__ __forceinline__ int scan_quads(
         __syncthreads();
         float* const out_row = out + row * static_cast<std::size_t>(out_stride) +
                                static_cast<std::size_t>(head) * value_dim + column;
-        out_row[0] = (p1 * scale) * sum4(outputs[0][group], lane);
-        out_row[out_stride] = (p2 * scale) * sum4(outputs[1][group], lane);
-        out_row[2 * out_stride] = (p3 * scale) * sum4(outputs[2][group], lane);
-        out_row[3 * out_stride] = (p4 * scale) * sum4(outputs[3][group], lane);
+        out_row[0] = scale * sum4(outputs[0][group], lane);
+        out_row[out_stride] = scale * sum4(outputs[1][group], lane);
+        out_row[2 * out_stride] = scale * sum4(outputs[2][group], lane);
+        out_row[3 * out_stride] = scale * sum4(outputs[3][group], lane);
         __syncthreads();
         t += 4;
     }

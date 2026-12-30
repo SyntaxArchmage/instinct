@@ -113,7 +113,7 @@ bool report_envelope(const std::vector<float>& actual,
 // cover, against the CPU reference applied once per token.
 void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
                          int tokens, const char* name, bool assert_close,
-                         bool deployed_inputs = false) {
+                         bool deployed_inputs = false, float log_decay = 0.0f) {
     const std::size_t state_values =
         static_cast<std::size_t>(heads) * key_dim * value_dim;
     const std::size_t qk_values =
@@ -128,7 +128,7 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
         static_cast<std::size_t>(tokens) * heads, 1, 3, 7);
     std::vector<float> beta =
         instinct::test::pattern(static_cast<std::size_t>(tokens) * heads, 3, 2, 5);
-    if (deployed_inputs) {
+    if (deployed_inputs || log_decay < 0.0f) {
         // The deployed GDN l2-normalizes k per key head, gates with positive
         // sigmoid beta, and keeps state across the window. Mirror that here so
         // the long audit is stable and measures accumulation, not a sawtooth
@@ -138,8 +138,13 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
                 k.data() + static_cast<std::size_t>(t) * key_heads * key_dim,
                 key_heads, key_dim, 1e-6f);
         }
-        for (float& value : beta) value = 0.25f - 0.25f * value;
-        for (float& value : gate) value *= 0.1f;
+        if (log_decay < 0.0f) {
+            std::fill(beta.begin(), beta.end(), 0.8f);
+            std::fill(gate.begin(), gate.end(), log_decay);
+        } else {
+            for (float& value : beta) value = 0.25f - 0.25f * value;
+            for (float& value : gate) value *= 0.1f;
+        }
     }
 
     std::vector<float> expected_state = state;
@@ -510,6 +515,20 @@ void check_gdn_step() {
     // over the whole 128-token prefill chunk; the report must stay finite.
     check_scan_envelope(48, 16, 128, 128, 128, "27B shape tokens 128", false,
                         /*deployed_inputs=*/true);
+
+    // Valid negative gates can underflow cumulative decay or overflow v/P_t
+    // in C2/C4. Hold finite state and outputs to the CPU serial FP32 reference
+    // without loosening the existing tolerance; also exercise the odd tail.
+    check_scan_envelope(48, 16, 128, 128, 1, "negative decay serial", true,
+                        false, -120.0f);
+    check_scan_envelope(48, 16, 128, 128, 2, "negative decay pair", true,
+                        false, -60.0f);
+    check_scan_envelope(48, 16, 128, 128, 4, "negative decay quad", true,
+                        false, -30.0f);
+    check_scan_envelope(48, 16, 128, 128, 13, "negative decay quad tail", true,
+                        false, -30.0f);
+    check_scan_envelope(48, 16, 128, 128, 128, "negative decay prefill", true,
+                        false, -30.0f);
 
     // The executable chunked-WY reference the CUDA slice will be held to.
     check_chunked_reference();
