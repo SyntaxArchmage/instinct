@@ -116,6 +116,25 @@ struct Q4_0Block {
         low = signed_nibbles(qs);
         high = signed_nibbles(qs >> 4);
     }
+
+    // Two-lane unit mapping: lane `half` (0 or 1) owns qs bytes 8*half..8*half+7
+    // as two 4-byte spans and the signed nibbles become the four packed int8
+    // words matching the two int2 activation loads at q8 byte 16*half (groups
+    // g0,g4,g1,g5 for half 0 and g2,g6,g3,g7 for half 1). The 18-byte block
+    // stride only guarantees 2-byte alignment, so each span is load_q4_span's
+    // 16-bit pair; the block's f16 scale rides along.
+    __device__ static void lane_int8_wide(const std::uint8_t* block, int half,
+                                          int& w0, int& w1, int& w2, int& w3,
+                                          float& scale) {
+        const std::uint8_t* qp = block + 2 + 8 * half;
+        const std::uint32_t first = load_q4_span(qp);
+        const std::uint32_t second = load_q4_span(qp + 4);
+        w0 = signed_nibbles(first);
+        w1 = signed_nibbles(first >> 4);
+        w2 = signed_nibbles(second);
+        w3 = signed_nibbles(second >> 4);
+        scale = load_f16(block);
+    }
 };
 
 struct Q4_1Block {
@@ -174,12 +193,16 @@ struct Q4_1Block {
     }
 };
 
-// dp4a unit lane width: the Q4_1 tiles map each 32-value unit onto two lanes of
-// 16 values (16 units per warp); Q4_0, Q5_K and every other unit keep the
+// dp4a unit lane width: the Q4_0 and Q4_1 tiles map each 32-value unit onto two
+// lanes of 16 values (16 units per warp); Q5_K and every other unit keep the
 // original four-lane, eight-unit mapping.
 template <typename Unit>
 __host__ __device__ constexpr int unit_lanes_per_unit() {
     return kLinearLanesPerUnit;
+}
+template <>
+__host__ __device__ constexpr int unit_lanes_per_unit<Q4_0Block>() {
+    return 2;
 }
 template <>
 __host__ __device__ constexpr int unit_lanes_per_unit<Q4_1Block>() {
