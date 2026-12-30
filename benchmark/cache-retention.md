@@ -1435,13 +1435,67 @@ SHA/build-info、cap/UUID、完整events/analysis与manual review存于
 `var/cache-retention/m9-cost/`。无callable `/simplify`接口，commit前为manual fallback。
 
 
+### M9：选择较早的兼容 checkpoint（保留 default OFF prototype）
+
+新增server-only default OFF `INSTINCT_DEDUP_ALIGNED`，依赖CUDA及既有DEDUP_CANCEL。
+只在paged pool有效、foreground prefill_chunk128、periodic checkpoint为128倍数、
+approximate reuse关闭时改变选择。读取live source的实际cached origin；只有source
+和waiter cached origins modulo128相同，才把真实shared prefix向前移到共同chunk
+boundary。无完整可复用chunk、相位不同、source已到/经过该boundary均保留独立prefill；
+其它mode保持原规则。原>cached+64、best overlap、driver progress和request_checkpoint
+检查继续生效。source为整个前缀的情形，rounded endpoint仍是prompt end时走原INT_MAX
+完成等待，否则用更早的finite checkpoint。没有current-cursor snapshot、online cost
+estimator、kernel、model math或driver改动。
+
+前两轮short65实验表明，实际arrival会改变哪个source等哪个waiter，nonaligned切块
+也会failed tokens；这次以兼容chunk grid作为新的明确机制验证。baseline为clean
+`ee399e4`、pending_dedup OFF/ALIGNED OFF；candidate为dirty同HEAD、pending_dedup ON/
+ALIGNED ON，其它retained flags相同。A/B测的是aligned dedup相对默认不等待路径，
+**不能把整个收益归因于alignment的边际加速**，也未测原unaligned8193路径的性能。
+
+同一个24G pressure点：idle GPU1 UUID Guard、cap24564MiB、576blocks/73728tokens、
+reserve3584MiB、block128、max_concurrency3、entries32，4×32K shared16K/private16K
+cache setup。三条新32K forks共享16K cached+8193fresh，各带8191private，均8output；
+两个waiters在第一条active后到来。真实fork为24577，candidate选择24576 checkpoint，
+保留source/waiter原128-row chunking。每个waiter重算1个shared token及8191private，
+合计8192；source仍prefill16384。serial references在group之后才跑。
+只做这一个capacity/context点及其reverse order，没有sweep或删掉outliers。
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| group wall | 70074.734→49920.913ms（−28.76%） | 70022.984→49744.295ms（−28.96%） |
+| mean request wall | 70054.757→49903.729ms（−28.76%） | −28.97% |
+| sum reported prompt_ms | 69913.039→49757.203ms（−28.83%） | −28.97% |
+| group fresh tokens | 49152→32768（−33.33%） | 相同 |
+| waiter cache_n / prompt_n | 16384/16384→24576/8192 | 相同 |
+| dedup waits / capacity waits | 0/0→2/0 | 相同 |
+| completed / failed / cancelled | 10/0/0→10/0/0 | 相同 |
+
+source与两个waiters的tokens各自匹配post-group exact serial reference，也跨binary
+完全一致，两轮均通过。final active/queue_depth0；queue stats增量与三条响应queue_ms
+之和在0.002ms内一致。首轮candidate两waiters queue约10.055/10.057s，source和waiters
+的wall都约49.9s，不能由queue大小误读成独立decode throughput。没有把按sequence重复
+归属的predicted_ms相加。8output和一个synthetic topology不能证明长期batch数值或
+Owner并发分布；此前M10 128output的第三wave失败仍保留为OPEN。
+
+CPU5checks通过。相位不匹配、其它modes、source已经过boundary的fallback未单独做GPU
+性能验证；代码保留原路径或不等待，不宣称这些输入获得同样收益。源代码的modulo选择
+不能替代GPU token gate，本轮仅证明上述32K/8output的兼容性与收益。这个prototype
+保留为实验branch default OFF；pending_dedup本身仍默认false，不做standard tier或
+全局性能promotion。完整online值得等判断、source abort/ready slot滞留与M13数值仍OPEN。
+
+冻结binaries/build-info/CMakeCache/source patch、两种order完整raw、UUID/cap、analysis
+和manual review在`var/cache-retention/m9-aligned/`。commit前没有callable `/simplify`
+接口，使用manual fallback review并处理findings，未冒称执行slash。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
-- M9 已补ready waiter完整queue_ms；同点两个waiters、checkpoint前deadline/disconnect通过。slot滞留/re-defer/source abort及online值得等判断仍待验证；short65 nonaligned checkpoint failed tokens，需先验证chunk boundary兼容性。
+- M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；其它grid/modes、slot滞留/re-defer/source abort和online worth-wait仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？

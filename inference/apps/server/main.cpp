@@ -1918,11 +1918,27 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         int best_id = -1;
         int best_need = 0;
         int best_overlap = 0;
+#ifdef INSTINCT_DEDUP_ALIGNED
+        const bool align_checkpoint = device_pool_blocks > 0 && prefill_chunk == 128 &&
+            options.serve_mode == instinct::scheduler::ServeMode::Foreground &&
+            options.prefix_checkpoint_tokens % 128 == 0 &&
+            options.approx_reuse_mismatches == 0;
+#endif
         for (const auto& [id, prompt] : inflight) {
             const std::size_t limit = std::min(prompt.size(), query.tokens.size());
             std::size_t common = 0;
             while (common < limit && prompt[common] == query.tokens[common]) ++common;
-            const int overlap = static_cast<int>(common);
+            int overlap = static_cast<int>(common);
+#ifdef INSTINCT_DEDUP_ALIGNED
+            if (align_checkpoint) {
+                const auto source = live.find(id);
+                if (source == live.end()) continue;
+                const int origin = static_cast<int>(source->second.cache_n);
+                if (overlap <= origin || cached % prefill_chunk != origin % prefill_chunk) continue;
+                // Preserve both requests' original chunk grids, even for a partial tail block.
+                overlap -= (overlap - origin) % prefill_chunk;
+            }
+#endif
             if (overlap < kMinSharedPrefixTokens || overlap <= cached + kMinSharedPrefixTokens ||
                 overlap <= best_overlap) {
                 continue;

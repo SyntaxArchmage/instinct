@@ -176,6 +176,9 @@ target_link_libraries(instinct-cli PRIVATE instinct_frontend instinct_models ins
                       instinct_warnings)
 
 add_executable(instinct-server apps/server/main.cpp)
+if(INSTINCT_DEDUP_ALIGNED)
+  target_compile_definitions(instinct-server PRIVATE INSTINCT_DEDUP_ALIGNED=1)
+endif()
 if(INSTINCT_KV_ADMISSION)
   target_compile_definitions(instinct-server PRIVATE INSTINCT_KV_ADMISSION=1)
 endif()
