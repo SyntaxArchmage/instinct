@@ -1189,6 +1189,78 @@ raw、cap/UUID manifests和analysis在`var/cache-retention/m13-mixed/`；没有M
 runtime改动。当前profile范围排除模型加载与其它层，不能断言完整forward的bottleneck。
 
 
+
+### M13 runtime：两版 prototype 均未通过 promotion
+
+实现了default OFF `INSTINCT_MIXED_FORWARD`：将各sequence的token rows按offset
+拼接，合并projection/MLP；paged attention的causal position、KV append和GDN
+conv/recurrent仍各自执行。验证unique state、context、token ranges和完整chunk的
+paged coverage，保留COW、layer reload与失败state语义，最后只取各sequence末行
+logits。driver每步选一条prefill和若干decode，用128−decode_count截prefill，并复用
+既有checkpoint/prompt completion hooks。没有改CUDA kernel或依赖。
+
+先做同一27B、24G cap、pool73728的backend probe：三条32K sources共享16K、各
+private16K；相同工作量126fresh+两个decode rows，三次交错order。对照492.584/
+488.920/488.727ms，mixed472.593/471.263/469.757ms。各sequence的initial argmax及
+之后7次decode tokens均一致，state lengths正确；logits最大absolute difference
+0.0970383，不是exact logits或普遍数值正确性证明。首个max_sequences8配置只得到
+61568-token pool，在pool检查处停止，未执行workload；改成与server一致的3后才
+运行，失败raw保留，未把它计为第二个capacity点。
+
+server沿用一个24G pressure点：cap24564MiB、576blocks/73728tokens、reserve3584MiB、
+block128、4×32K shared16K/private16K setup、max_concurrency3、entries32。SHARED/
+PREFIX admission、residency、touch/pageable两侧ON，pending_dedup OFF，仅M13 OFF/ON。
+五次wave仅第一条append128fresh，另外两条exact cached decode，各8output；
+post-wave serial reference之后才跑。自然append不是capacity/context sweep。
+
+| 五-wave diagnostic metric | 初版OFF→ON | fixed tile + tiny-tail split OFF→ON |
+|---|---|---|
+| mean makespan | 687.118→796.108ms（+15.86%） | 688.278→690.109ms（+0.27%） |
+| median makespan | 655.628→768.440ms（+17.21%） | 656.063→660.464ms（+0.67%） |
+| mean request wall | +14.68% | −0.83% |
+| completed / failed | 34/0→34/0 | 34/0→34/0 |
+| capacity waits / mixed calls | 0/0→0/10 | 0/0→0/10 |
+| cross-binary token gate | failed | failed |
+
+两版都在第2wave的fresh row出现差异，前4个tokens相同；初版后续从271分支变为846
+分支，修正版变为198分支。其它4个fresh waves及所有exact rows一致，各自post-wave
+reference也一致。reference重用candidate自己的cache，不能替代cross-binary gate。
+两次全部raw在gate前保存；表仅作负结果诊断，不能视为有效性能promotion。
+不做reverse或standard suite promotion，runtime、flags和新增unit case均已撤回。
+
+为检查是否只有短suffix限制收益，另做同一显存/32K sources点的1024fresh单wave，
+两个exact decoders仍各8output。初版触发7次mixed call，各侧10completed/0failed、
+capacity waits0、cross-binary和serial tokens通过；wall4160.110→4246.969ms（+2.09%）。
+两个exact请求约4051/4055→3973/3982ms，但fresh请求4147→4233ms，仍无makespan收益。
+这是synthetic workload诊断，不是context/capacity sweep，也不足以证明所有long suffix。
+
+诊断发现初版126+2切块的最后2个prefill query在32K context下走unsplit attention，
+仅48query warps；尾步4rows的projection又回落到另一arm。standalone同一32896
+history、q_len2、heads24/kv_heads4/dim256、f16、block128，只分配一层KV、无weights：
+50calls、10warmup、两个order，unsplit7.924/7.924ms，19splits1.607/1.590ms；使用现有
+深decode粒度128splits后7.899/7.898→0.297601/0.297616ms。两版split与unsplit最大
+float差异约2.74e−9/3.07e−9，1e−4 operator tolerance通过。不是24G server promotion。
+
+修正版固定所有projection/MLP为128rows，padding不进入任何state、KV、GDN或sampler，
+unused attention/GDN outputs置零；只在M13 ON的27B深q_len2 core使用128splits。
+这两项合并改动收敛了性能退化，但仍failed tokens，不能分别归因或保留。初版restore
+705→65blocks，修正版705→705；少restore并没有使初版更快。shutdown cached0为清理后
+的gauge，不是运行时occupancy。mixed decode timing包含共同prefill工作，不能由其
+predicted_ms直接计算独立decode tok/s或宣称TTFT改善。
+
+CPU原有5checks及新增M13 ON driver case通过，后者覆盖126+1+1 budget、checkpoint127、
+完整prompt_fed/末行接受、prompt hook、serial tokens与scheduler释放；长130token case
+使用稳定的all-attention tiny fixture，原tiny GDN weights会在serial reference阶段
+overflow。GDN continuation由上述real27B probe覆盖。不能用CPU case代替GPU gate。
+
+源码、两版patch/binaries、backend probe、初始错误配置、全部HTTP raw、tiny19/128
+operator证据、manifests和runtime-analysis.json在`var/cache-retention/m13-mixed/`。
+measure binaries由dirty2a7267f同一runtime source按flag隔离；最终working diff做manual
+simplification review，当前工具无callable `/simplify`接口，未冒称执行该slash command。
+M13完整设计仍OPEN；tiny-prefill dispatch可作为独立arm覆盖前提继续验证，mixed的
+数值一致性和更广泛sequence组合尚未解决。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1197,7 +1269,7 @@ runtime改动。当前profile范围排除模型加载与其它层，不能断言
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - M9 已保留paged dedup waiter的deadline轮询；完整dedup queue_ms、online值得等判断、disconnect及多waiter开销仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
-- M13 projection合并在相同row预算下有operator收益；统一arm时exact一致，但production decode切换arm存在数值差异。完整mixed-forward/state continuation及单点server收益仍待验证。
+- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。tiny-query split有operator收益，需独立server验证；mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
