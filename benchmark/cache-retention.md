@@ -1309,13 +1309,63 @@ sampler为null，不能由其声称实测peak VRAM；cap和pool由harness/server
 当前没有callable `/simplify`接口，commit前使用manual fallback review，未冒称执行slash。
 
 
+### M9 测量基础：把 dedup prefix wait 计入 queue_ms
+
+在现有default OFF `INSTINCT_DEDUP_CANCEL`路径内补齐ready waiter计量。原server仅在
+TaskQueue第一次pop时计入queue_ns，WaitingTask/ready携带该值，release后未刷新；
+因此响应queue_ms与累计stats虽然相互一致，都漏掉prefix wait和ready slot wait。
+新逻辑在ready task实际获得slot后，用elapsed(enqueued_at)替换此前计入的值；
+取消/disconnect时替换为0。重复进入ready或capacity waiter仍替换同一个累计interval，
+不叠加完整interval。初次pop时已过deadline的task返回实际计入的0，防止后续扣减
+未计入的时间。只有server main 15行改动，没有新增flag、checkpoint选择、kernel、
+model state或online estimator；既有switch默认OFF和CUDA/KV admission约束保持不变。
+
+一个24G pressure点，idle GPU1 UUID Guard、cap24564MiB、576blocks/73728tokens、
+reserve3584MiB、block128、max_concurrency3、entries32；先建立4×32K shared16K/
+private16K cache，再送入3条32K forks（shared16K cached+8K in-flight、private8K，
+各8output），两个waiters从24K checkpoint恢复。serial references之后才跑。
+再使用相同32K geometry的一条natural new fork，在checkpoint前分别发送1s deadline
+和socket disconnect waiter；source继续完成。没有capacity/context sweep。
+两侧retained flags相同，仅candidate包含该source patch；baseline clean `d382e1d`，
+candidate dirty `d382e1d`，两侧binary/build-info和source patch冻结。
+
+| measurement | baseline | fixed |
+|---|---:|---:|
+| waiter 1 queue_ms | 244.834ms | 10068.080ms |
+| waiter 2 queue_ms | 246.243ms | 10066.223ms |
+| stats queue delta | 491.101333ms | 20134.323293ms |
+| sum response queue_ms | 491.102ms | 20134.323ms |
+| group wall（diagnostic） | 49775.373ms | 49861.492ms |
+| deadline response wall | 1044.503ms | 1048.237ms |
+| cancel/disconnect时active | 1 / 1 | 1 / 1 |
+| completed / cancelled / failed / abandoned | 12 / 1 / 0 / 1 | 12 / 1 / 0 / 1 |
+| dedup waits / capacity waits | 4 / 0 | 4 / 0 |
+
+所有3forks与cancel source的cross-binary tokens及各自post-wave serial reference一致。
+每侧final active/queue_depth0。取消阶段stats增量仅source queue：0.027439/0.016599ms，
+与source响应0.027/0.017ms在rounding范围内一致；取消和disconnect均没有残余累计值，
+未观察到counter underflow。CPU5checks通过。group wall单轮+0.17%、cancel source
+wall−0.24%，不作为性能改善或regression结论，也不是standard tier promotion。
+这项保留的是测量correctness，不能称完整M9已完成。
+
+实测覆盖checkpoint释放、两个waiters、checkpoint前deadline/disconnect；尚未单独覆盖
+ready因slot不足滞留、反复re-defer、source abort、admission后取消，也不宣称全局queue
+accounting已修复。account与dispatch之间瞬间过deadline的直接请求仍可能保留initial
+charge，属于后续一般计量问题。online值得等判断还需completed prefill call的真实
+rate、scheduler阻塞与checkpoint/clone成本，不能把tokens长度冒充在线时间估计。
+
+完整harness、source.patch、冻结binary/build-info、GPU/cap、raw/analysis和manual review
+位于`var/cache-retention/m9-timing/`。commit前没有callable `/simplify`接口，使用manual
+fallback review，未冒称执行slash；未改变现有M13/tiny-prefill negative结论。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
-- M9 已保留paged dedup waiter的deadline轮询；完整dedup queue_ms、online值得等判断、disconnect及多waiter开销仍待验证。
+- M9 已补ready waiter完整queue_ms；同点两个waiters、checkpoint前deadline/disconnect通过。slot滞留/re-defer/source abort及online值得等判断仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？

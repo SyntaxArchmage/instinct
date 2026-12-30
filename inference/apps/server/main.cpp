@@ -1720,6 +1720,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         if (!deadline_expired) {
             stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
         }
+#ifdef INSTINCT_DEDUP_CANCEL
+        // Deferred tasks carry the amount actually added to the cumulative counter.
+        if (deadline_expired) return 0;
+#endif
         return queue_ns;
     };
 
@@ -2018,6 +2022,17 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                 ready.push_back(std::move(held));
                 continue;
             }
+#ifdef INSTINCT_DEDUP_CANCEL
+            if (device_pool_blocks > 0) {
+                // Include prefix and slot waits only when a ready task can run.
+                const auto queue_ns = task_cancelled(held.task.writer, server_stopping,
+                                                     held.task.deadline)
+                                          ? 0 : instinct::frontend::elapsed_ns(held.task.enqueued_at);
+                stats->queue_ns.fetch_sub(held.queue_ns, std::memory_order_relaxed);
+                stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+                held.queue_ns = queue_ns;
+            }
+#endif
             dispatch(held.task, std::move(held.active), held.queue_ns, true);
         }
     };
