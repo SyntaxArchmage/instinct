@@ -5,6 +5,7 @@
 #include "gguf_fixture.h"
 #include "frontend/generate.h"
 #include "frontend/interleave.h"
+#include "kernel/cuda/fa3_attention.h"
 #include "kernel/plan.h"
 #include "kernel/plan/plan_table.h"
 #include "kernel/quant.h"
@@ -610,6 +611,11 @@ void check_paged_contiguous_parity(
     using instinct::models::qwen38::cuda::DevicePagedKvPool;
     std::string error;
     const int vocab = static_cast<int>(device_model.config().vocab_size);
+    const auto geometry =
+        instinct::models::qwen38::attention_geometry(device_model.config());
+    CHECK(geometry.has_value());
+    const bool fa3 = instinct::kernel::cuda::attention_paged_fa3_supported(
+        geometry->heads, geometry->kv_heads, geometry->key_length);
     auto pool =
         DevicePagedKvPool::allocate(device_model.config(), 128, 4, &error);
     if (!pool) throw std::runtime_error("parity pool: " + error);
@@ -680,7 +686,7 @@ void check_paged_contiguous_parity(
     check_parity(contiguous_logits, paged_logits);
     const auto& short_workspace = p96a.paged->attention_workspace.attention;
     CHECK(short_workspace.prefill_partials.size() == 0);
-    CHECK(short_workspace.split_partials.size() > 0);
+    CHECK((short_workspace.split_partials.size() == 0) == fa3);
 
     // Chunked 256-token prefill hits the prefill split rung on its second
     // chunk; serial and grouped decode at depth 257 hit the decode split rung.
@@ -737,10 +743,15 @@ void check_paged_contiguous_parity(
         CHECK(paged_scratch.attention_k.size() == 0);
         CHECK(paged_scratch.attention_v.size() == 0);
     }
-    CHECK(paged_scratch.attention_workspace.qg.size() == 0);
+    // FA3 skips the legacy prefill split buffer, so the grouped path cannot
+    // reuse it for decode and keeps its workspaces in batch scratch instead.
+    const bool reuse_prefill =
+        p1.paged->attention_workspace.attention.can_reuse_prefill_for_decode(
+            *geometry);
+    CHECK((paged_scratch.attention_workspace.qg.size() == 0) == reuse_prefill);
     CHECK(paged_scratch.attention_workspace.split_partials.size() == 0);
-    CHECK(paged_scratch.gdn_workspace.qkv.size() == 0);
-    CHECK(paged_scratch.mlp_workspace.up.size() == 0);
+    CHECK((paged_scratch.gdn_workspace.qkv.size() == 0) == reuse_prefill);
+    CHECK((paged_scratch.mlp_workspace.up.size() == 0) == reuse_prefill);
 
     // Depth 1025 batch decode takes the 64-split rung and exercises the gated
     // q8 combine for deeper splits, then serial decode at depth 1026 takes the
@@ -765,7 +776,7 @@ void check_paged_contiguous_parity(
                                     contiguous_logits.data(), &error));
     const auto& deep_workspace = pdeep.paged->attention_workspace.attention;
     const auto* prefill_partials = deep_workspace.prefill_partials.data();
-    CHECK(prefill_partials != nullptr);
+    CHECK((prefill_partials == nullptr) == fa3);
     CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &paged_scratch,
                                     paged_logits.data(), &error));
     check_parity(contiguous_logits, paged_logits);

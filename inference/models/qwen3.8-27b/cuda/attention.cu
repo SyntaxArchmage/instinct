@@ -812,9 +812,9 @@ kc::Status attention_core_batch_paged(
     if (!paged_attention_geometry_ok(config, rope, pool, layer, &dims, &rot)) {
         return kc::Status::Error;
     }
-    // FA3 takes one sequence; larger groups keep the grouped kernels.
-    const bool fa3 = batch == 1 && kc::attention_paged_fa3_supported(
-                                       dims.heads, dims.kv_heads, dims.key_length);
+    // Use the same attention math as serial decode for each grouped row.
+    const bool fa3 = kc::attention_paged_fa3_supported(
+        dims.heads, dims.kv_heads, dims.key_length);
     int split_sequences = 0;
     for (int index = 0; index < batch; ++index) {
         if (block_tables[index] == nullptr || positions[index] < 0) {
@@ -858,9 +858,14 @@ kc::Status attention_core_batch_paged(
             pool->block_tokens, positions, batch, dims.kv_dim);
     }
     if (fa3 && status == kc::Status::Ok) {
-        status = kc::attention_paged_fa3(q, pool->k(layer), pool->v(layer), block_tables[0],
-                                         pool->block_tokens, 1, positions[0] + 1, dims.heads,
-                                         dims.kv_heads, dims.key_length, attn);
+        for (int index = 0; index < batch && status == kc::Status::Ok; ++index) {
+            const std::size_t offset =
+                static_cast<std::size_t>(index) * dims.q_dim;
+            status = kc::attention_paged_fa3(
+                q + offset, pool->k(layer), pool->v(layer), block_tables[index],
+                pool->block_tokens, 1, positions[index] + 1, dims.heads,
+                dims.kv_heads, dims.key_length, attn + offset);
+        }
     }
     int grouped = 0;
     int deep = 0;
@@ -938,13 +943,14 @@ kc::Status attention_core_batch_paged(
     // As the split path's fused epilogue does, hand the output projection its
     // q8 activation.
     const bool fa3_q8 = fa3 && attn_activation != nullptr &&
-                        kc::sigmoid_mul_strided_q8_supported(dims.heads, dims.key_length,
-                                                             gate_stride);
+                        kc::sigmoid_mul_strided_q8_supported(
+                            batch * dims.heads, dims.key_length, gate_stride);
     bool gated = gated_q8;
     if (status == kc::Status::Ok && fa3_q8) {
         std::uint64_t generation = 0;
-        status = kc::sigmoid_mul_strided_q8(attn, qg + dims.key_length, dims.heads,
-                                            dims.key_length, gate_stride, attn, &generation);
+        status = kc::sigmoid_mul_strided_q8(
+            attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
+            gate_stride, attn, &generation);
         if (status == kc::Status::Ok) {
             attn_activation->seq = batch;
             attn_activation->in_dim = dims.q_dim;
