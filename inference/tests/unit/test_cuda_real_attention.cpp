@@ -34,31 +34,30 @@ void expect_bitwise(const std::vector<float>& actual,
     }
 }
 
-// The deployed decode cell: eight sequences taking one decode step over 8191
-// past keys. At 128 splits both the group and the single-sequence launches
-// reach the whole-kv_head co-located triple tier (G=3; the group runs 24 heads
-// x 128 splits x 8 sequences = 24576 single-head warps). Both paths start from
-// identical pattern-filled caches, and the group seam (project + core_batch +
-// out) must reproduce eight serial full_attention_block decodes bitwise, so a
-// tier, partition or co-location change cannot move the deployed rows without
-// this test noticing.
+// The deployed decode cells: eight sequences taking one decode step over `past`
+// keys. The 8K cell (8191 past keys) runs the 128-split rung for both shapes;
+// the 4K cell (4096 past keys) runs the 16-head 96-split rung and the 24-head
+// 128-split rung. Both paths start from identical pattern-filled caches, and
+// the group seam (project + core_batch + out) must reproduce eight serial
+// full_attention_block decodes bitwise, so a tier, partition or co-location
+// change cannot move the deployed rows without this test noticing.
 void check_deep_group_decode(
     const instinct::models::qwen38::Config& config,
     const instinct::models::qwen38::cuda::DeviceAttentionWeights& weights,
-    const instinct::models::qwen38::cuda::DeviceRopeTables& rope) {
+    const instinct::models::qwen38::cuda::DeviceRopeTables& rope, int kPast) {
     using instinct::kernel::cuda::Status;
     using instinct::models::qwen38::cuda::DeviceAttentionState;
     using instinct::models::qwen38::cuda::DeviceAttentionWorkspace;
     constexpr int kSequences = 8;
-    constexpr int kPast = 8191;
-    // decode_splits(kPast + 1) — the 128-split rung shared by every depth from
-    // 4096 keys on; the batch split cases in test_cuda_attention cover the
-    // kernel itself.
-    constexpr int kSplits = 128;
     const int hidden = static_cast<int>(config.embedding_length);
     const int heads = static_cast<int>(config.head_count);
     const int kv_heads = static_cast<int>(config.head_count_kv);
     const int head_dim = static_cast<int>(config.key_length);
+    // decode_splits(kPast + 1, heads): the rung the model ladder picks at this
+    // depth and shape (128 for both shapes at 8K, 96 for the 16-head 4K cell);
+    // the batch split cases in test_cuda_attention cover the kernel itself.
+    const int kSplits =
+        instinct::models::qwen38::cuda::decode_splits(kPast + 1, heads);
     const int q_dim = heads * head_dim;
     const int kv_dim = kv_heads * head_dim;
     const std::size_t out_values =
@@ -148,8 +147,9 @@ void check_deep_group_decode(
                 kSequences, kPast, kSplits, group_heads_per_warp,
                 serial_heads_per_warp);
     // The 27B (ratio 6) reaches the triple tier and the 9B (ratio 4) the pair
-    // tier, and at 128 splits the serial reference reaches the same tier one
-    // sequence at a time; batch and serial still have to agree bit for bit.
+    // tier, and the serial reference reaches the same tier one sequence at a
+    // time; batch and serial still have to agree bit for bit. At the 9B's 4K
+    // cell 96 splits keeps 16 * 96 / 2 = 768 pair warps on the pair gate.
     const int ratio = heads / kv_heads;
     CHECK(ratio == 6 || ratio == 4);
     const int expected_heads_per_warp = ratio == 6 ? 3 : 2;
@@ -350,33 +350,47 @@ void check_real_attention() {
     instinct::test::expect_close(actual2, expected2, "cuda real full_attention append",
                                  0.05, 0.05);
 
-    // The deployed deep cell: the group seam must match the serial block
-    // bitwise at 8K depth, where only the group path reaches the G=3 tier.
-    check_deep_group_decode(*config, *weights, rope);
+    // The deployed deep cells: the group seam must match the serial block
+    // bitwise at 8K depth (where only the group path reaches the G=3 tier) and
+    // at the 4K cell (4096 past keys, where the 16-head 9B takes the 96-split
+    // rung and the 24-head 27B keeps 128).
+    check_deep_group_decode(*config, *weights, rope, 8191);
+    check_deep_group_decode(*config, *weights, rope, 4096);
     // The shallow grouped cell exercises the D=6 prefetched attention_batch
     // kernel over the burst's 33..63-key depth range.
     check_shallow_group_decode(*config, *weights, rope);
 
-    // The decode split ladder, pinned at every rung boundary and its neighbours:
-    // the boundaries are 64 (shallow 8 -> 4), 256 (4 -> 8), 1024 (8 -> 64) and
-    // 4096 (64 -> 128), and 63/255/1023/2048/8193/16383 are interior points
-    // that a re-constant must not turn into a rung. Returning the 1024 rung to
-    // 32 gives the ctx-1024 decode G=1 single-head streams with twice the K/V
-    // traffic, moving the 128 rung back up to 16384 puts the single-request 4K
-    // decode (4097-4112 keys) on the 64-split pair grid the deep rows measure
-    // underfilled (0.28 of the warp capacity), and dropping the 128 rung leaves
-    // the deployed 32K decode there, so the table is the regression guard.
+    // The decode split ladder, pinned at every rung boundary and its neighbours
+    // for both deployed head counts: the boundaries are 64 (shallow 8 -> 4),
+    // 256 (4 -> 8), 1024 (8 -> 64), 4096 (64 -> 128 on 24 heads, 64 -> 96 on 16
+    // heads) and 8192 (96 -> 128 on 16 heads), and 63/255/1023/2048/8193/16383
+    // are interior points that a re-constant must not turn into a rung.
+    // Returning the 1024 rung to 32 gives the ctx-1024 decode G=1 single-head
+    // streams with twice the K/V traffic, moving the 128 rung back up to 16384
+    // puts the single-request 4K decode on the 64-split pair grid the deep rows
+    // measure underfilled (0.28 of the warp capacity), the 9B's 16-head 4K
+    // band at 128 splits is 342 blocks = 1.24 waves on the 46-SM 3070 while 96
+    // splits is 256 blocks = 0.93 wave at the same pair gate (768 pair warps),
+    // and 24 heads must keep 128 there (96 splits drops single_head_warps/3 to
+    // 768, below the 1024 triple gate, back to G=2 with 50% more K/V reads), so
+    // the table is the regression guard.
     struct RungPin {
         int total;
+        int heads;
         int splits;
     };
     const RungPin rungs[] = {
-        {63, 8},      {64, 4},      {255, 4},     {256, 8},
-        {1023, 8},    {1024, 64},   {2048, 64},   {4095, 64},
-        {4096, 128},  {8191, 128},  {8192, 128},  {8193, 128},
-        {16383, 128}, {16384, 128}, {16385, 128}, {32768, 128}};
+        {63, 16, 8},     {64, 16, 4},     {255, 16, 4},    {256, 16, 8},
+        {1023, 16, 8},   {1024, 16, 64},  {2048, 16, 64},  {4095, 16, 64},
+        {4096, 16, 96},  {8191, 16, 96},  {8192, 16, 128}, {8193, 16, 128},
+        {16383, 16, 128},{16384, 16, 128},{16385, 16, 128},{32768, 16, 128},
+        {63, 24, 8},     {64, 24, 4},     {255, 24, 4},    {256, 24, 8},
+        {1023, 24, 8},   {1024, 24, 64},  {2048, 24, 64},  {4095, 24, 64},
+        {4096, 24, 128}, {8191, 24, 128}, {8192, 24, 128}, {8193, 24, 128},
+        {16383, 24, 128},{16384, 24, 128},{16385, 24, 128},{32768, 24, 128}};
     for (const RungPin& pin : rungs) {
-        CHECK(instinct::models::qwen38::cuda::decode_splits(pin.total) ==
+        CHECK(instinct::models::qwen38::cuda::decode_splits(pin.total,
+                                                            pin.heads) ==
               pin.splits);
     }
 }

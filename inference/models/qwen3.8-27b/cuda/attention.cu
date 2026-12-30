@@ -300,7 +300,7 @@ kc::Status attention_core(const Config& config,
     // Decode at depth is latency-bound on the serial KV loop; split it across
     // warps and combine the online-softmax partials.
     const bool split_decode = seq == 1 && uses_split_decode(total);
-    const int splits = split_decode ? decode_splits(total) : 1;
+    const int splits = split_decode ? decode_splits(total, dims.heads) : 1;
     if (split_decode) {
         if (!workspace->split_partials.reserve(split_scratch_bytes(dims, 1))) {
             return kc::Status::Error;
@@ -558,7 +558,7 @@ kc::Status attention_core_batch(const Config& config,
                                static_cast<std::size_t>(index) * (2 * dims.q_dim) +
                                dims.key_length;
             split_lens[deep] = total;
-            split_counts[deep] = decode_splits(total);
+            split_counts[deep] = decode_splits(total, dims.heads);
             if (split_counts[deep] > max_splits) {
                 max_splits = split_counts[deep];
             }

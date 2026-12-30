@@ -123,9 +123,9 @@ instinct::kernel::cuda::Status attention_core(
     instinct::kernel::cuda::F16Activation* attn_tile = nullptr);
 
 // The decode split ladder: how many chunks a deep sequence's key range is cut
-// into. A pure function of the depth (`total` = past + 1 keys), so the serial
-// and group cores pick the same partition and stay bitwise. Measured on the
-// current cp.async kernel: the 1024-4095 band runs 64 splits; at ctx-1024
+// into. A pure function of (depth, heads) (`total` = past + 1 keys), so the
+// serial and group cores pick the same partition and stay bitwise. Measured on
+// the current cp.async kernel: the 1024-4095 band runs 64 splits; at ctx-1024
 // (1025-1040 keys) the 32-split rung launched 24 single-head warps x 32 = 768
 // warps (256 blocks x 3 warps, G=1, 0.22 waves and 10.11% achieved occupancy)
 // and each warp streamed its own K/V, while 64 splits makes single_head_warps
@@ -134,19 +134,28 @@ instinct::kernel::cuda::Status attention_core(
 // 64 partials instead of 32). Earlier tuning at 8192 keys found 64 splits
 // strongly ahead of 32 (b1 211.9 us vs 334.8, +58%; b2 249.7 vs 410.8, +64%)
 // while 32 only won at batch 8 by 3% (310.7 vs 301.9). From 4096 keys on the
-// rung is 128: the deployed 4K decode (4097-4112 keys) at 64 splits launches
-// 768 pair warps (256 blocks x 3 warps, 0.28 of the ~21-warp/SM capacity) and
-// ncu reports the grid too small at 10.09% achieved occupancy, while the 128
-// rung's 3072 single-head warps trip the existing G=3 triple gate for 1024 warps
-// (grid 342 blocks x 3 warps) that share each K/V load across three q-heads.
+// 24-head ratio-6 shape (the 27B) keeps 128: its 3072 single-head warps trip
+// the existing G=3 triple gate for 1024 warps (grid 342 blocks x 3 warps) that
+// share each K/V load across three q-heads, and 96 splits would cut
+// single_head_warps/3 to 768, below the 1024 triple gate and back to G=2
+// (50% more K/V reads). The 16-head ratio-4 shape (the 9B) reaches only the
+// G=2 pair tier: at 128 splits its 2048 single-head warps launch 342 blocks x
+// 3 warps, which on the 46-SM 3070 (6 blocks/SM = 276 blocks per wave) is
+// 1.24 waves with a 24% second-wave tail, while 96 splits keeps the pair gate
+// (16 * 96 / 2 = 768 pair warps, still at kAttentionPairMinWarps) and lands
+// 256 blocks = 0.93 wave with the same K/V bytes, so the 4096..8191 band runs
+// 96 for 16 q-heads.
 // The deep 32K decode had the same 768-warp underfill at 64 splits (streaming
 // the cache at ~1.1 TB/s where the b8 row reaches ~1.85 TB/s), and the previous
 // 32 -> 64 step at b1 depth bought +54% (326.7 -> 211.6 us at 32K). Shallow
 // decode depths below 64 keys use eight splits so each warp's key chain is
 // halved, while depths 64..255 keep the four-split rung.
 constexpr int kMaxDecodeSplits = 128;
-constexpr int decode_splits(int total) {
-    if (total >= 4096) return kMaxDecodeSplits;
+constexpr int decode_splits(int total, int heads) {
+    if (total >= 4096) {
+        if (heads == 16 && total < 8192) return 96;
+        return kMaxDecodeSplits;
+    }
     if (total >= 1024) return 64;
     if (total >= 256) return 8;
     if (total < 64) return 8;
