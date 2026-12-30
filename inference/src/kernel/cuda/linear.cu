@@ -120,6 +120,15 @@ __device__ __forceinline__ int q4_wide_dp4a(int w0, int w1, int w2, int w3,
     return dot;
 }
 
+// One lane's 16 activation bytes of a two-lane Q4 unit arrive as one
+// 16-byte-aligned int4 at q8 byte 16*half (q8_workspace.cuh: the lane-major
+// block stores the two-lane unit's words contiguously, unit stride 32 bytes and
+// row stride a multiple of 32). The four words are the two int2 loads' words in
+// the same order.
+__device__ __forceinline__ int4 q4_wide_activation(const int8_t* ptr) {
+    return *reinterpret_cast<const int4*>(ptr);
+}
+
 // Accumulates one 32-element unit for a lane of the linear mapping: eight units
 // per warp, kLinearLanesPerUnit lanes per unit. One activation load is shared by
 // `Rows` output rows, so the x traffic is amortized over Rows times the FMAs;
@@ -474,17 +483,16 @@ __device__ __forceinline__ void dp4a_decode_row(
                 Q4_0Block::lane_int8_wide(unit, tile.lane_in_unit, w0, w1, w2,
                                           w3, weight_scale);
             }
-            // The lane's 16 activation bytes arrive as two adjacent int2 loads
-            // at q8 byte 16*half (q8_workspace.cuh).
-            const int2 a0 = *reinterpret_cast<const int2*>(act_ptr);
-            const int2 a1 = *reinterpret_cast<const int2*>(act_ptr + 8);
+            // The lane's 16 activation bytes arrive as one aligned int4 at q8
+            // byte 16*half (q8_workspace.cuh).
+            const int4 act = q4_wide_activation(act_ptr);
             const float scale = *act_scale;
             const int dot =
-                q4_wide_dp4a(w0, w1, w2, w3, a0.x, a0.y, a1.x, a1.y);
+                q4_wide_dp4a(w0, w1, w2, w3, act.x, act.y, act.z, act.w);
             if constexpr (Unit::kDp4aMin) {
                 const int lane_sum = q4_wide_dp4a(
-                    0x01010101, 0x01010101, 0x01010101, 0x01010101, a0.x, a0.y,
-                    a1.x, a1.y);
+                    0x01010101, 0x01010101, 0x01010101, 0x01010101, act.x,
+                    act.y, act.z, act.w);
                 sum = fmaf(static_cast<float>(dot) * weight_scale +
                                static_cast<float>(lane_sum) * weight_min,
                            scale, sum);
@@ -612,10 +620,9 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
                     static_cast<std::size_t>(tile.first + t) * width +
                     static_cast<std::size_t>(unit_index) * Unit::kSize +
                     q8_lane_offset(2 * tile.lane_in_unit);
-                // The lane's 16 activation bytes arrive as two int2 loads at
-                // q8 bytes 16*half and 16*half+8 (q8_workspace.cuh).
-                const int2 a0 = *reinterpret_cast<const int2*>(xq + base);
-                const int2 a1 = *reinterpret_cast<const int2*>(xq + base + 8);
+                // The lane's 16 activation bytes arrive as one aligned int4 at
+                // q8 byte 16*half (q8_workspace.cuh).
+                const int4 act = q4_wide_activation(xq + base);
                 const float act_scale =
                     xscale[static_cast<std::size_t>(tile.first + t) * units +
                            unit_index];
@@ -625,14 +632,14 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
                 int lane_sum = 0;
                 if constexpr (Unit::kDp4aMin) {
                     lane_sum = q4_wide_dp4a(
-                        0x01010101, 0x01010101, 0x01010101, 0x01010101, a0.x,
-                        a0.y, a1.x, a1.y);
+                        0x01010101, 0x01010101, 0x01010101, 0x01010101, act.x,
+                        act.y, act.z, act.w);
                 }
 #pragma unroll
                 for (int r = 0; r < Rows; ++r) {
                     const int dot = q4_wide_dp4a(w[r][0], w[r][1], w[r][2],
-                                                 w[r][3], a0.x, a0.y, a1.x,
-                                                 a1.y);
+                                                 w[r][3], act.x, act.y, act.z,
+                                                 act.w);
                     if constexpr (Unit::kDp4aMin) {
                         sums[r][t] = fmaf(
                             static_cast<float>(dot) * weight_scale[r] +
@@ -908,10 +915,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
 #pragma unroll 2
     for (int unit_index = tile.unit_slot; unit_index < units;
          unit_index += kUnits) {
-        // The lane's 16 activation bytes arrive as two adjacent int2 loads at
-        // q8 byte 16*half (q8_workspace.cuh).
-        const int2 a0 = *reinterpret_cast<const int2*>(act_unit);
-        const int2 a1 = *reinterpret_cast<const int2*>(act_unit + 8);
+        // The lane's 16 activation bytes arrive as one aligned int4 at q8 byte
+        // 16*half (q8_workspace.cuh).
+        const int4 act = q4_wide_activation(act_unit);
         const float scale = *act_scale;
         int w0;
         int w1;
@@ -920,13 +926,13 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
         float weight_scale;
         Q4_0Block::lane_int8_wide(gate_unit, tile.lane_in_unit, w0, w1, w2, w3,
                                   weight_scale);
-        gate_sum = fmaf(static_cast<float>(q4_wide_dp4a(w0, w1, w2, w3, a0.x,
-                                                        a0.y, a1.x, a1.y)),
+        gate_sum = fmaf(static_cast<float>(q4_wide_dp4a(w0, w1, w2, w3, act.x,
+                                                        act.y, act.z, act.w)),
                         weight_scale * scale, gate_sum);
         Q4_0Block::lane_int8_wide(up_unit, tile.lane_in_unit, w0, w1, w2, w3,
                                   weight_scale);
-        up_sum = fmaf(static_cast<float>(q4_wide_dp4a(w0, w1, w2, w3, a0.x,
-                                                      a0.y, a1.x, a1.y)),
+        up_sum = fmaf(static_cast<float>(q4_wide_dp4a(w0, w1, w2, w3, act.x,
+                                                      act.y, act.z, act.w)),
                       weight_scale * scale, up_sum);
         gate_unit += kUnits * Q4_0Block::kBytes;
         up_unit += kUnits * Q4_0Block::kBytes;
@@ -1017,10 +1023,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
                 static_cast<std::size_t>(tile.first + t) * in_dim +
                 static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
                 q8_lane_offset(2 * tile.lane_in_unit);
-            // The lane's 16 activation bytes arrive as two adjacent int2 loads
-            // at q8 byte 16*half (q8_workspace.cuh).
-            const int2 a0 = *reinterpret_cast<const int2*>(xq + base);
-            const int2 a1 = *reinterpret_cast<const int2*>(xq + base + 8);
+            // The lane's 16 activation bytes arrive as one aligned int4 at q8
+            // byte 16*half (q8_workspace.cuh).
+            const int4 act = q4_wide_activation(xq + base);
             const float act_scale =
                 xscale[static_cast<std::size_t>(tile.first + t) * units +
                        unit_index];
@@ -1028,12 +1033,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
             for (int r = 0; r < Rows; ++r) {
                 const int gate_dot = q4_wide_dp4a(
                     gate_w[r][0], gate_w[r][1], gate_w[r][2], gate_w[r][3],
-                    a0.x, a0.y, a1.x, a1.y);
+                    act.x, act.y, act.z, act.w);
                 gate_sums[r][t] = fmaf(static_cast<float>(gate_dot),
                                        gate_scale[r] * act_scale, gate_sums[r][t]);
                 const int up_dot = q4_wide_dp4a(
-                    up_w[r][0], up_w[r][1], up_w[r][2], up_w[r][3], a0.x, a0.y,
-                    a1.x, a1.y);
+                    up_w[r][0], up_w[r][1], up_w[r][2], up_w[r][3], act.x,
+                    act.y, act.z, act.w);
                 up_sums[r][t] = fmaf(static_cast<float>(up_dot),
                                      up_scale[r] * act_scale, up_sums[r][t]);
             }
@@ -1222,18 +1227,17 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
                     static_cast<std::size_t>(tile.first + t) * width +
                     static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
                     q8_lane_offset(2 * tile.lane_in_unit);
-                // The lane's 16 activation bytes arrive as two adjacent int2
-                // loads at q8 byte 16*half (q8_workspace.cuh).
-                const int2 a0 = *reinterpret_cast<const int2*>(xq + base);
-                const int2 a1 = *reinterpret_cast<const int2*>(xq + base + 8);
+                // The lane's 16 activation bytes arrive as one aligned int4 at
+                // q8 byte 16*half (q8_workspace.cuh).
+                const int4 act = q4_wide_activation(xq + base);
                 const float act_scale =
                     xscale[static_cast<std::size_t>(tile.first + t) * units +
                            unit_index];
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
                     const int dot = q4_wide_dp4a(w[r][0], w[r][1], w[r][2],
-                                                 w[r][3], a0.x, a0.y, a1.x,
-                                                 a1.y);
+                                                 w[r][3], act.x, act.y, act.z,
+                                                 act.w);
                     sums[r][t] = fmaf(static_cast<float>(dot),
                                       weight_scale[r] * act_scale, sums[r][t]);
                 }
@@ -2815,15 +2819,15 @@ __device__ __forceinline__ void q4_row_dp4a(
         int w3;
         float scale;
         Q4_0Block::lane_int8_wide(unit, lane_in_unit, w0, w1, w2, w3, scale);
-        // The lane's 16 activation bytes arrive as two adjacent int2 loads at
-        // q8 byte 16*half (q8_workspace.cuh).
+        // The lane's 16 activation bytes arrive as one aligned int4 at q8 byte
+        // 16*half (q8_workspace.cuh).
         const std::int8_t* act_lane =
             xq + static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
             q8_lane_offset(2 * lane_in_unit);
-        const int2 a0 = *reinterpret_cast<const int2*>(act_lane);
-        const int2 a1 = *reinterpret_cast<const int2*>(act_lane + 8);
+        const int4 act = q4_wide_activation(act_lane);
         const float act_scale = xscale[unit_index];
-        const int dot = q4_wide_dp4a(w0, w1, w2, w3, a0.x, a0.y, a1.x, a1.y);
+        const int dot =
+            q4_wide_dp4a(w0, w1, w2, w3, act.x, act.y, act.z, act.w);
         sum = fmaf(static_cast<float>(dot), scale * act_scale, sum);
     }
     const float total = warp_sum(sum);
