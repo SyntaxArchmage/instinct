@@ -62,8 +62,8 @@ option(INSTINCT_WITH_BENCHMARK "Build the ggml-backed benchmark reference and to
 option(INSTINCT_WITH_BENCHMARK_E2E
        "Also build the llama.cpp logits reference (requires model weights)" OFF)
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
-option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" OFF)
-option(INSTINCT_WITH_FA3 "Paged attention through the vendored FlashAttention-3 (SM90, f16 pool)" OFF)
+set(CROQTILE_ROOT "" CACHE PATH "CroqTile checkout (contains runtime/choreo.h)")
+set(CUTLASS_ROOT "" CACHE PATH "CUTLASS checkout; empty = CROQTILE_ROOT/extern/cutlass")
 option(INSTINCT_HOST_EXTENTS "Use layer-major extents for paged host KV copies" OFF)
 option(INSTINCT_LAYER_RELOAD "Overlap paged host KV reload with layer computation" OFF)
 option(INSTINCT_PROACTIVE_BACKUP "Back up full paged KV blocks after serial forward" OFF)
@@ -114,17 +114,6 @@ endif()
 if(INSTINCT_LAYER_RELOAD AND NOT INSTINCT_HOST_EXTENTS)
   message(FATAL_ERROR "INSTINCT_LAYER_RELOAD requires INSTINCT_HOST_EXTENTS")
 endif()
-if(INSTINCT_KV_F16)
-  # Every translation unit that sees the pool must agree on its element.
-  add_compile_definitions(INSTINCT_KV_F16=1)
-endif()
-option(INSTINCT_WITH_CROQTILE
-       "Build the CroqTile-generated kernel arms (requires CROQTILE_ROOT)" OFF)
-
-if(INSTINCT_WITH_CROQTILE AND NOT INSTINCT_WITH_CUDA)
-  message(FATAL_ERROR "INSTINCT_WITH_CROQTILE requires INSTINCT_WITH_CUDA=ON")
-endif()
-
 if(INSTINCT_WITH_CUDA)
   if(CMAKE_VERSION VERSION_LESS 3.18)
     message(FATAL_ERROR "INSTINCT_WITH_CUDA requires CMake >= 3.18")
@@ -135,6 +124,37 @@ if(INSTINCT_WITH_CUDA)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_ARCHITECTURES "90" CACHE STRING "CUDA architectures to build")
   enable_language(CUDA)
+endif()
+
+# One CUTLASS path for detection and use; the derived value stays out of the cache.
+if(NOT CUTLASS_ROOT AND CROQTILE_ROOT)
+  set(CUTLASS_ROOT "${CROQTILE_ROOT}/extern/cutlass")
+endif()
+
+# The faster SM90 arms, and the f16 pool FA3 needs, default to ON when their
+# external headers are configured on the first configure of a build directory.
+set(fa3_default OFF)
+set(croqtile_default OFF)
+if(INSTINCT_WITH_CUDA AND CMAKE_CUDA_ARCHITECTURES MATCHES "90"
+   AND EXISTS "${CUTLASS_ROOT}/include/cute/tensor.hpp")
+  set(fa3_default ON)
+  if(EXISTS "${CROQTILE_ROOT}/runtime/choreo.h")
+    set(croqtile_default ON)
+  endif()
+endif()
+option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" ${fa3_default})
+if(INSTINCT_KV_F16)
+  # Every translation unit that sees the pool must agree on its element.
+  add_compile_definitions(INSTINCT_KV_F16=1)
+else()
+  set(fa3_default OFF)
+endif()
+option(INSTINCT_WITH_CROQTILE
+       "Build the CroqTile-generated kernel arms (requires CROQTILE_ROOT)" ${croqtile_default})
+option(INSTINCT_WITH_FA3
+       "Paged attention through the vendored FlashAttention-3 (SM90, f16 pool)" ${fa3_default})
+if(INSTINCT_WITH_CROQTILE AND NOT INSTINCT_WITH_CUDA)
+  message(FATAL_ERROR "INSTINCT_WITH_CROQTILE requires INSTINCT_WITH_CUDA=ON")
 endif()
 
 if(INSTINCT_WITH_BENCHMARK_E2E AND NOT INSTINCT_WITH_BENCHMARK)

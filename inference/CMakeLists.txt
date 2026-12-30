@@ -27,13 +27,11 @@ if(INSTINCT_WITH_CUDA)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
 
   if(INSTINCT_WITH_CROQTILE)
-    set(CROQTILE_ROOT "" CACHE PATH "CroqTile checkout (contains runtime/choreo.h)")
     if(NOT EXISTS "${CROQTILE_ROOT}/runtime/choreo.h")
       message(FATAL_ERROR
               "INSTINCT_WITH_CROQTILE requires CROQTILE_ROOT to a CroqTile checkout "
               "(got '${CROQTILE_ROOT}')")
     endif()
-    set(CUTLASS_ROOT "${CROQTILE_ROOT}/extern/cutlass" CACHE PATH "CUTLASS checkout")
     if(NOT EXISTS "${CUTLASS_ROOT}/include/cute/tensor.hpp")
       message(FATAL_ERROR
               "INSTINCT_WITH_CROQTILE requires CUTLASS_ROOT with cute headers "
@@ -61,7 +59,6 @@ if(INSTINCT_WITH_CUDA)
   # FlashAttention-3 forward kernels (third_party/flash-attention), with the
   # flags SGLang builds them with. SM90a only, so its own object library.
   if(INSTINCT_WITH_FA3)
-    set(CUTLASS_ROOT "" CACHE PATH "CUTLASS checkout")
     if(NOT INSTINCT_KV_F16 OR NOT EXISTS "${CUTLASS_ROOT}/include/cute/tensor.hpp")
       message(FATAL_ERROR "INSTINCT_WITH_FA3 requires INSTINCT_KV_F16 and CUTLASS_ROOT")
     endif()

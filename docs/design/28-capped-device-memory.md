@@ -23,6 +23,6 @@
 - 淘汰只看 LRU：条目的 block 全部与别人共享时，淘汰它腾不出 pool 空间。
 - host tier 开启时，decode 中途缺 block 会触发同步 demote。
 - 缓存条目的 GDN state（151 MiB/条，在 device 上时）在 pool 之外，只靠条目数上限约束。
-- KV 默认是 f32；同样显存下可放的 token 数是 f16 的一半。CMake 选项
-  `INSTINCT_KV_F16`（默认关）把 paged 池存成 f16，计算仍是 f32：逐层 host image
-  和 RoPE 直写只支持 f32 池，host tier 按 block 搬运不受影响。速度与输出差异未测。
+- f16 KV 池（`INSTINCT_KV_F16`，默认值见 [29](29-serving-build-defaults.md)）把 paged 池存成
+  f16，计算仍是 f32：逐层 host image 和 RoPE 直写只支持 f32 池，host tier 按 block 搬运
+  不受影响。输出差异未测。

@@ -402,7 +402,7 @@ compute 竞争或 24G server 性能；不能声称完整 M1 或 M11 已验证。
 
 ```bash
 cmake -S . -B var/build-cuda-f16 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DCMAKE_CUDA_ARCHITECTURES=90
+  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DINSTINCT_WITH_FA3=OFF -DCMAKE_CUDA_ARCHITECTURES=90
 cmake --build var/build-cuda-f16 --target probe_cuda_retention instinct-server -j 8
 python3 benchmark/harness/test_cache_retention.py
 python3 benchmark/harness/cache_retention.py \
@@ -414,7 +414,7 @@ python3 benchmark/harness/cache_retention.py \
   --fixture var/cache-retention/chronological-fixture.jsonl --orders chronological \
   --out var/cache-retention/chronological.json
 cmake -S . -B var/build-cuda-croqtile-f16 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DINSTINCT_WITH_CROQTILE=ON \
+  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DINSTINCT_WITH_CROQTILE=ON -DINSTINCT_WITH_FA3=OFF \
   -DCMAKE_CUDA_ARCHITECTURES=90 -DCROQTILE_ROOT=/home/albert/workspace/croqtile \
   -DCUTLASS_ROOT=/home/albert/workspace/instinct-paper-private/fa3-src/cutlass-57e3cfb
 cmake --build var/build-cuda-croqtile-f16 --target probe_cuda_retention instinct-server -j 8

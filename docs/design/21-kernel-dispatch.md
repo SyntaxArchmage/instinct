@@ -113,7 +113,7 @@ struct Key {
   choreo 版本、生成命令、`.co` sha；默认构建不依赖 choreo compiler。这是对
   [07](07-repo-layout.md) I6「生成物不入库」的显式例外，manifest/CI 校验见 OPEN。
 - 依赖头：`choreo.h` + CUTLASS 子集。`INSTINCT_WITH_CROQTILE=ON` 时编译进
-  `instinct_kernel_cuda`，默认 OFF。v1 通过 `CROQTILE_ROOT`/`CUTLASS_ROOT`
+  `instinct_kernel_cuda`，默认值见 [29](29-serving-build-defaults.md)。v1 通过 `CROQTILE_ROOT`/`CUTLASS_ROOT`
   指向外部 checkout；vendored 子集见 OPEN。License 合规：CroqTile 是
   Apache-2.0 with CHOREO exceptions，CUTLASS 是 BSD-3-Clause。
 - 权重：Q4_0 直接使用现有 packed buffer，两个 typed view（每 32-block 的第 0 个
