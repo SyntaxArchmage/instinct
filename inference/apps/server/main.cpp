@@ -2054,6 +2054,15 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         std::vector<DeferredTask> batch;
         batch.swap(ready);
         for (DeferredTask& held : batch) {
+#ifdef INSTINCT_DEDUP_CANCEL
+            if (device_pool_blocks > 0 &&
+                task_cancelled(held.task.writer, server_stopping, held.task.deadline)) {
+                // Cancellation needs no driver slot or KV reservation.
+                stats->queue_ns.fetch_sub(held.queue_ns, std::memory_order_relaxed);
+                dispatch(held.task, std::move(held.active), 0, true);
+                continue;
+            }
+#endif
             // A freed waiter still needs a slot: the driver refuses past its cap.
             if (driver.active() >= max_concurrency
 #ifdef INSTINCT_KV_ADMISSION

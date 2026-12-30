@@ -1719,13 +1719,81 @@ manual `/simplify` fallback review，确认数字对应完整raw且没有扩大�
 
 
 
+
+## M9 ready waiter 在 slot 占满时及时 cancellation（2026-12-30）
+
+发现`drain_ready`先检查driver slot/capacity_waiter，再检查deadline/disconnect。已经
+checkpoint release的waiter从waiting转为ready，slots持续占满时不再被waiting的poll
+覆盖，导致expired/abandoned请求继续持有ActiveCount并推迟响应。
+
+最小修复：在ready的slot检查前复用`task_cancelled`；cancelled时撤销此前记入的
+queue_ns，直接以queue_ns0 dispatch到既有cancellation response路径，不需要driver
+slot或KV reservation。仅`INSTINCT_DEDUP_CANCEL`且paged pool生效；该flag仍default
+OFF。不改变KV admission、model math、checkpoint/chunk grid或source cancel policy。
+
+同一GPU1 UUID Guard、cap24564MiB/576blocks/73728tokens、reserve3584MiB、block128、
+host524288、entries32、maxconcurrency3，4×32K shared16K/private16K setup不变。
+构造source32K/128output/90sdeadline，waiter32K/128output/15sdeadline，共享8193fresh
+与8191private；再启动两条exact cached32K occupiers，2048output预算、20sdeadline，
+实际各生成104tokens后cancel。长output预算只用于占满3个driver slots，不声称完整
+2048output correctness或新增capacity/context sweep。
+
+为证明ready状态，A/B两侧独立冻结临时trace binaries，记录release、首次full-slot stall
+及首次expired时的age/active。trace不改变model工作，原始patch/build stamp保留；两侧
+每phase仅少量log，测的是cancellation response，不把它当作unprofiled kernel speed。
+临时trace从working source全部移除，最终runtime diff仅9行，clean server重建成功。
+
+| metric | baseline→candidate |
+|---|---|
+| checkpoint release age | 11024.441→11015.558ms，position24576 |
+| first ready stall active | 3→3 |
+| expired age / active | 15185.159/3→15179.672/3 |
+| waiter cancelled response wall | 20296.228→15181.910ms（−25.20%，提前5114.318ms） |
+| deadline overshoot | 5296.228→181.910ms（−96.57%） |
+| active at waiter response | 1→3 |
+| source wall | 26589.572→26713.214ms（+0.46%） |
+| group wall | 26595.243→26718.751ms（+0.46%） |
+
+baseline在deadline过后仍被slot check跳过，直到occupiers取消、driver slot释放才回应；
+candidate在3个live请求仍占slot时响应。source/group wall没有改善，单pair不声称全局
+throughput提升、其它requests统计等价或bounded deadline保证；181.910ms residual
+overshoot包含不可抢占prefill chunk。此处保留的是ready cancellation correctness fix
+及该specific response latency收益。
+
+两侧source完整128tokens与post-serial及跨binary一致；两个occupiers各104tokens全部
+与各自serial references及跨binary一致。waiter cancelled无tokens、queue_ms0。phase
+1completed/3cancelled/0failed，含references final8completed/3cancelled/0failed、
+active/queue_depth0；queue accounting误差0.000338/−0.001139ms，capacity_waits0，
+dedup_waits1，无contamination。因occupiers刻意deadline取消，不能把这一组当成全部
+请求完成的吞吐对比。没有验证capacity_waiter持有时的ready blockage或driver exception。
+
+12项frontend/scheduler checks通过。commit前manual `/simplify` fallback review确认
+先cancel后slot的必要性、旧queue计数只撤销一次、既有dispatch在KV checks之前处理
+cancellation；不抽取只为9行变化而增加的helper，避免改变其它waiting路径。无callable
+slash工具，未冒称执行`/simplify`。raw/scripts、冻结binary/patch/build stamps/CMakeCache、
+独立cross-binary分析在`var/cache-retention/m9-ready/`。capacity仿真24G，compute/
+bandwidth仍为H800。
+
+随后candidate-only ready disconnect control：相同setup/capacity/context/source及两条
+occupiers，waiter无deadline，以raw HTTP socket提交。只在trace已证明checkpoint
+release/full3slots后关闭连接；group age11093.326ms时断开，
+290.557ms后观测queue_abandoned+1、active仍为3。source完整128tokens、
+occupiers实际各104/104tokens均与serial references一致；final8completed/2cancelled/0failed、
+queue_abandoned+1、active/queue_depth0，phase queue accounting误差
+0.000367ms，capacity_waits0、dedup_waits1，无contamination。
+这是ready disconnect cleanup evidence，不是baseline A/B latency或完整2048output证据。
+script/raw/log与独立核对在同目录`disconnect.py`、`disconnect/`、`disconnect-analysis.json`。
+commit前manual fallback review再确认cleanup和scope，临时trace已全部移除。
+
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
-- M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；source deadline/re-defer在128output通过；measured deadline reject同点makespan约−1%，source wall约+24%，default OFF prototype。其它grid/modes、slot滞留/driver exception、full online worth-wait仍待验证。
+- M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；source deadline/re-defer在128output通过；measured deadline reject同点makespan约−1%，source wall约+24%，default OFF prototype。ready full-slot expiry/disconnect已验证并修复；其它grid/modes、capacity_waiter blockage/driver exception、full online worth-wait仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
