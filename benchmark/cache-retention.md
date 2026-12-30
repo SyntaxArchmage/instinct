@@ -1787,6 +1787,59 @@ commit前manual fallback review再确认cleanup和scope，临时trace已全部�
 
 
 
+
+## M13 tiny-query 在 Q4_1 contraction fix 后仍失败（2026-12-30）
+
+新的`97221be` Q4_1 fix消除了single/batch rounding差异，影响2-row prefill路径，因此
+有理由重新诊断此前tiny-prefill的第5wave失败。此次只做numerical diagnostic，没有
+重跑performance A/B或恢复已被拒绝的runtime作为默认实现。
+
+两侧都基于`d9443e2` fixed arithmetic，只有原default OFF TINY_PREFILL_SPLIT arm
+OFF/ON不同。idle GPU1 UUID Guard、cap24564MiB、block128、576blocks/73728tokens、
+reserve3584MiB、residency enabled、4×32K shared16K/private16K setup，5次仅第一条
+append2，其它两条exact source；与原tiny-prefill使用同一capacity/context点。
+
+直接PagedDeviceModel probe在每wave保存fresh2之后及exact sources的initial logits，
+再从三条cached prompt states clone，以historical OFF的每wave各8tokens做identical
+teacher inputs，保存7次3-row batch和逐条serial的full logits。生成状态不写回prompt
+sources，每wave检查4条cached GPU GDN sources保持byte immutable。该probe隔离model
+numerics，没有模拟完整server admission、HTTP或混合prefill/decode的实际执行顺序，
+不能用来报告server latency；historical teacher输入不自动当作新版本的expected tokens。
+
+实测baseline对全部120个historical teacher tokens的argmax均一致，因此本case中旧
+teacher仍对应fixed arithmetic的完整greedy轨迹。两侧各105次batch/serial full-logits
+比较均逐字节一致、argmax无差异，包含signed-zero bits；Q4_1 contraction分歧已消除。
+两条exact control rows在120次cross-flag比较中的80次全部full-logits逐字节一致。
+
+split arm仍失败：第5wave（index4）、fresh row0、step3，在相同前三个teacher inputs
+之后OFF选197，ON选28，精确复现旧runtime从第4token分歧的部位。OFF197对28的margin
+为0.01773834，ON28对197的margin为0.02644205；该step full-logits maxabs0.06521106，
+248316个float bytes不同。只有这一处teacher-input argmax mismatch，但它已经足以
+否定greedy token gate，不能因其余119处一致而接受candidate。
+
+分歧从第1wave fresh initial logits就存在：248320个float全部byte不同，maxabs
+0.05418611，argmax同为26、OFF top2 margin0.00925899。这说明误差在tiny prefill
+之后已经进入model，不是等到batch decode才首次出现。完整model logits误差不能与
+旧synthetic standalone operator的maxabs3.07e−9混用；后者不能界定实际model误差。
+
+两侧每wave cached GPU GDN immutability通过；residency counter都为restored1378、
+evicted261、sources10，working tree超过pool。没有检测每个KV block的immutability，
+也没有测host transfer、queue、最终HTTP tokens或performance，不能扩大证据范围。
+
+仅从此次单变量实验可确定split attention arm引入分歧；尚不能把它归因于FTZ、dot
+contraction或combine哪一项。代码核对：tiny2 OFF在paired_warps<512时走one-warp row
+cp.async路径；ON使用two-row/head-group prefill split、FTZ partial softmax与combine。
+它同时改变row grouping、partition及accumulation，下一步需capture实际q/K/V与各层
+attention output，逐项对照；不得通过降低token gate或只挑前4waves接受原型。
+
+candidate原型3files/CMake option全部撤回，CMake cache中移除TINY_PREFILL_SPLIT，
+clean retained server重建成功。保留失败diagnostic source/probes/build commands/flags、
+固定teacher输入、全部full logits、逐case分析、GPU UUID/cap和manual review于
+`var/cache-retention/tiny-q41/`。commit前无callable `/simplify`，执行manual fallback
+review，确认没有把serial一致冒称cross-flag一致，也没有新增performance收益。
+M13完整mixed tile与数值兼容仍OPEN。capacity仿真24G，compute/bandwidth仍为H800。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1795,7 +1848,7 @@ commit前manual fallback review再确认cleanup和scope，临时trace已全部�
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；source deadline/re-defer在128output通过；measured deadline reject同点makespan约−1%，source wall约+24%，default OFF prototype。ready full-slot expiry/disconnect已验证并修复；其它grid/modes、capacity_waiter blockage/driver exception、full online worth-wait仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
-- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
+- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；新Q4_1 fix后两侧105次batch/serial full-logits均byte exact，但tiny split仍在同一第5wave step3失败；已测margin0.01774/0.02644，runtime继续撤回。需capture实际attention q/K/V，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
