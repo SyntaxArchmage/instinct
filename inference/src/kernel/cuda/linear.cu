@@ -6,6 +6,7 @@
 #include "epilogue.cuh"
 #include "launch.cuh"
 #include "q8_workspace.cuh"
+#include "q6_numeric.cuh"
 #include "quant_units.cuh"
 #include "reduction.cuh"
 
@@ -102,6 +103,30 @@ constexpr bool kQ4Dp4a = std::is_same_v<Unit, Q4_0Block> ||
                          std::is_same_v<Unit, Q4_1Block>;
 static_assert(kTokensPerWarp <= F32Tile::kLaneMaxTokens, "tile exceeds lane path");
 static_assert(kTokensPerWarp <= Q4_0Block::kLaneMaxTokens, "tile exceeds lane path");
+
+// Keep the original decoder at every multi-token width. The one-token
+// Q6_K head uses CUTLASS's exact packed-byte conversion without quantizing x.
+template <bool PackedBytes>
+__device__ __forceinline__ float4 decode_q6_phase(
+    const std::uint8_t* unit, const Q6_KBlock::DecodeLane& lane, int phase,
+    float d) {
+    if constexpr (!PackedBytes) {
+        return Q6_KBlock::decode_phase(unit, lane, phase, d);
+    } else {
+        const std::uint8_t* ql = unit + lane.ql_offset + phase * 64;
+        const std::uint8_t* qh = unit + lane.qh_offset + phase * 32;
+        const std::uint32_t ql_bytes = load_q4_span(ql);
+        const std::uint32_t qh_bytes = load_q4_span(qh);
+        const std::uint32_t packed =
+            ((ql_bytes >> lane.ql_shift) & 0x0F0F0F0Fu) |
+            (((qh_bytes >> lane.qh_shift) & 0x03030303u) << 4);
+        const auto* scales = reinterpret_cast<const std::int8_t*>(unit + 192);
+        const float ds =
+            d * static_cast<float>(scales[lane.scale_index + phase * 8]);
+        const float4 q = detail::q6_f32_byteperm(packed);
+        return make_float4(ds * q.x, ds * q.y, ds * q.z, ds * q.w);
+    }
+}
 
 __device__ __forceinline__ float dot8(const float4& wl, const float4& wh,
                                       const float4& al, const float4& ah) {
@@ -1921,7 +1946,7 @@ __global__ void __launch_bounds__(CtaWarps * 32,
             const float d = load_f16(unit + 208);
 #pragma unroll
             for (int phase = 0; phase < 2; ++phase) {
-                const float4 w = Q6_KBlock::decode_phase(unit, lane, phase, d);
+                const float4 w = decode_q6_phase<Tokens == 1>(unit, lane, phase, d);
 #pragma unroll
                 for (int t = 0; t < Tokens; ++t) {
                     const float4 xv = *reinterpret_cast<const float4*>(
