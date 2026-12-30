@@ -1,11 +1,45 @@
 #include "cuda_fixture.h"
+#include "runtime/cuda/pinned_buffer.h"
 
 #include <cstddef>
 #include <utility>
 #include <vector>
 
 namespace {
+void check_pinned_reserve() {
+    using instinct::runtime::cuda::PinnedBuffer;
+    constexpr std::size_t mib = 1u << 20;
+    constexpr std::size_t budget = 12 * mib;
+    CHECK(PinnedBuffer::reserve_pool(8 * mib, 2, budget) == 1);
+    CHECK(PinnedBuffer::reserve_pool(3 * mib, 1, budget) == 1);
+    CHECK(PinnedBuffer::reserve_pool(163840, 2, budget) == 1);
+    CHECK(PinnedBuffer::pool_free_bytes() == budget);
+    {
+        PinnedBuffer rows;
+        CHECK(rows.allocate(8 * mib));
+        CHECK(PinnedBuffer::pool_free_bytes() == 4 * mib);
+        CHECK(PinnedBuffer::live_bytes() == 8 * mib);
+        PinnedBuffer miss;
+        CHECK(miss.allocate(4 * mib));
+        CHECK(PinnedBuffer::pool_free_bytes() == 0);
+        CHECK(PinnedBuffer::live_bytes() == budget);
+        PinnedBuffer staging;
+        CHECK(!staging.allocate(1));
+        CHECK(!staging.allocate(0));
+        CHECK(PinnedBuffer::pool_free_bytes() == 0);
+        CHECK(PinnedBuffer::live_bytes() == budget);
+    }
+    CHECK(PinnedBuffer::live_bytes() == 0);
+    CHECK(PinnedBuffer::pool_free_bytes() == budget);
+    PinnedBuffer too_large;
+    CHECK(!too_large.allocate(budget + mib));
+    CHECK(PinnedBuffer::pool_free_bytes() == budget);
+    PinnedBuffer::set_pool_limit(0);
+    CHECK(PinnedBuffer::pool_free_bytes() == 0);
+}
+
 void check_device_buffer() {
+    check_pinned_reserve();
     instinct::test::DeviceBuffer buffer;
     const std::vector<float> source = {1.0f, -2.0f, 0.5f, 3.25f};
     const std::size_t bytes = source.size() * sizeof(float);

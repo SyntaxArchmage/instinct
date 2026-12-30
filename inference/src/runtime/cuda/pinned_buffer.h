@@ -24,8 +24,14 @@ public:
     bool allocate(std::size_t bytes);
 
     // Bytes of released blocks the free list may keep. The default 0 frees every
-    // block on release. Blocks still held by a buffer are not counted.
+    // block on release and clears any reserve budget.
     static void set_pool_limit(std::size_t bytes);
+    // Before serving, populate the free list with whole blocks. The budget
+    // includes live buffers, retained blocks and transient staging; a fresh
+    // allocation that cannot fit fails. Returns the number added, including
+    // partial success.
+    static std::size_t reserve_pool(std::size_t block_bytes, std::size_t count,
+                                    std::size_t budget);
     static std::size_t pool_free_bytes();
     // Bytes of pinned blocks buffers currently hold, free list excluded.
     static std::size_t live_bytes();

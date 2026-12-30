@@ -124,6 +124,22 @@ public:
     static void set_host_image_pool_limit(std::size_t bytes) {
         DeviceModel::set_host_image_pool_limit(bytes);
     }
+    // Populate the same size classes used by offload_state before the first
+    // eviction. The host budget covers both recurrent images and KV blocks.
+    std::size_t reserve_host_images(std::size_t tokens, std::size_t images) const {
+        using runtime::cuda::PinnedBuffer;
+        const auto geometry = kv_geometry(config());
+        const auto gdn = gdn_state_shape(config());
+        if (!geometry || !gdn) return 0;
+        const std::size_t budget = tokens * geometry->bytes_per_token;
+        const std::size_t block = pool_.block_bytes();
+        const std::size_t layers = images * geometry->gdn_layers;
+        PinnedBuffer::reserve_pool(gdn->recurrent_values * sizeof(float), layers, budget);
+        PinnedBuffer::reserve_pool(gdn->window_values * sizeof(float), layers, budget);
+        PinnedBuffer::reserve_pool(config().embedding_length * sizeof(float), images, budget);
+        PinnedBuffer::reserve_pool(block, budget / block, budget);
+        return PinnedBuffer::pool_free_bytes();
+    }
     // Pinned memory the host tier occupies. Images share blocks, so their
     // prompt lengths do not add up to it.
     static std::size_t host_image_bytes() {

@@ -72,6 +72,18 @@ constexpr long kMaxConcurrencyOption = 64;
 // what a sequence holds is a claim about memory, not the memory itself. 128
 // keeps a block's bookkeeping within one prefill chunk.
 constexpr int kKvBlockTokens = 128;
+constexpr std::size_t kHostPoolImages = 64;
+// The opt-in reserve uses the same host budget; more recurrent-state slots
+// trade idle KV blocks for the observed parked-image working set.
+constexpr std::size_t kPreparedHostPoolImages = 96;
+// Staging headroom for demotion when pre-pinned: at most 1/8 of the KV budget.
+constexpr std::size_t kMaxStagingBytes = std::size_t{2304} << 20;
+
+// Opt-in: pin the whole host tier at startup.
+bool prepin_host_cache() {
+    const char* value = std::getenv("INSTINCT_PREPIN_HOST_CACHE");
+    return value && std::strcmp(value, "1") == 0;
+}
 constexpr int kListenBacklog = 16;
 // One thread and one request buffer per connection, so the connection cap is
 // the server's memory ceiling. Deployment capacity, not a request-validation
@@ -1475,8 +1487,14 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             const std::size_t kv_bytes =
                 options.host_cache_tokens * geometry->bytes_per_token;
             ModelT::set_host_image_pool_limit(
-                kv_bytes + 64 * geometry->gdn_state_bytes + (std::size_t{256} << 20));
-            set_host_bytes_budget<ModelT>(cache, model, kv_bytes, 0);
+                kv_bytes + kHostPoolImages * geometry->gdn_state_bytes +
+                (std::size_t{256} << 20));
+            // Demote copies before evicting parked images. Leave room for a
+            // full 32K f16 paged image and rounded GDN/hidden buffers; otherwise
+            // staging can fail before the cache gets a chance to make room.
+            const std::size_t staging =
+                prepin_host_cache() ? std::min(kv_bytes / 8, kMaxStagingBytes) : 0;
+            set_host_bytes_budget<ModelT>(cache, model, kv_bytes - staging, 0);
         }
     }
     if (!options.persist_path.empty() && std::filesystem::exists(options.persist_path)) {
@@ -2768,6 +2786,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "paged KV pool: %s\n",
                                  paged_error.c_str());
                     return 1;
+                }
+                // Pinning the whole host tier can take seconds and commits RAM
+                // even on an idle server. Make this startup trade-off explicit.
+                if (options.host_cache_tokens && prepin_host_cache()) {
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto bytes = paged->reserve_host_images(
+                        options.host_cache_tokens, kPreparedHostPoolImages);
+                    const auto elapsed = std::chrono::steady_clock::now() - start;
+                    std::fprintf(stderr, "paged host pool: pre-pinned %zu MiB in %.1f ms\n",
+                                 bytes >> 20, std::chrono::duration<double, std::milli>(
+                                                  elapsed).count());
                 }
                 return serve(*paged, *gguf, eos_token, options);
             }

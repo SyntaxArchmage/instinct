@@ -2,7 +2,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -18,6 +20,20 @@ struct Pool {
     std::multimap<std::size_t, void*> free;
     std::size_t free_bytes = 0;
     std::size_t limit = 0;
+    std::size_t budget = std::numeric_limits<std::size_t>::max();
+
+    std::size_t room(std::size_t live) const {
+        return live < budget ? std::min(limit, budget - live) : 0;
+    }
+
+    void trim(std::size_t room) {
+        while (free_bytes > room) {
+            auto largest = std::prev(free.end());
+            (void)cudaFreeHost(largest->second);
+            free_bytes -= largest->first;
+            free.erase(largest);
+        }
+    }
 };
 
 std::atomic<std::size_t> g_live_bytes{0};
@@ -53,13 +69,31 @@ void PinnedBuffer::set_pool_limit(std::size_t bytes) {
     Pool& p = pool();
     const std::lock_guard<std::mutex> lock(p.mutex);
     p.limit = bytes;
-    // Shrinking the limit releases the largest blocks first.
-    while (p.free_bytes > p.limit && !p.free.empty()) {
-        auto largest = std::prev(p.free.end());
-        (void)cudaFreeHost(largest->second);
-        p.free_bytes -= largest->first;
-        p.free.erase(largest);
+    if (!bytes) p.budget = std::numeric_limits<std::size_t>::max();
+    p.trim(p.room(g_live_bytes));
+}
+
+std::size_t PinnedBuffer::reserve_pool(std::size_t block_bytes, std::size_t count,
+                                       std::size_t budget) {
+    const std::size_t capacity = round_up(block_bytes);
+    if (capacity < block_bytes || capacity == 0) return 0;
+    Pool& p = pool();
+    const std::lock_guard<std::mutex> lock(p.mutex);
+    p.limit = p.budget = budget;
+    const std::size_t room = p.room(g_live_bytes);
+    p.trim(room);
+    std::size_t added = 0;
+    while (added < count && capacity <= room - p.free_bytes) {
+        const auto it = p.free.emplace(capacity, nullptr);
+        if (cudaMallocHost(&it->second, capacity) != cudaSuccess) {
+            p.free.erase(it);
+            (void)cudaGetLastError();
+            break;
+        }
+        p.free_bytes += capacity;
+        ++added;
     }
+    return added;
 }
 
 std::size_t PinnedBuffer::pool_free_bytes() {
@@ -72,7 +106,8 @@ std::size_t PinnedBuffer::live_bytes() { return g_live_bytes; }
 
 bool PinnedBuffer::allocate(std::size_t bytes) {
     reset();
-    if (bytes == 0) return false;
+    const std::size_t capacity = round_up(bytes);
+    if (bytes == 0 || capacity < bytes) return false;
     {
         // Smallest free block that fits without wasting more than a quarter.
         Pool& p = pool();
@@ -87,31 +122,41 @@ bool PinnedBuffer::allocate(std::size_t bytes) {
             g_live_bytes += capacity_;
             return true;
         }
+        // A reserve's budget includes an image while it is being staged.
+        // Offload can fail and let the cache evict instead of exceeding it.
+        const std::size_t live = g_live_bytes.load();
+        if (live > p.budget || capacity > p.budget - live) return false;
+        // Trade idle blocks of another size for this miss.
+        g_live_bytes += capacity;
+        p.trim(p.room(live + capacity));
     }
-    const std::size_t capacity = round_up(bytes);
     void* pointer = nullptr;
-    if (cudaMallocHost(&pointer, capacity) != cudaSuccess) return false;
+    if (cudaMallocHost(&pointer, capacity) != cudaSuccess) {
+        g_live_bytes -= capacity;
+        return false;
+    }
     data_ = pointer;
     bytes_ = bytes;
     capacity_ = capacity;
-    g_live_bytes += capacity_;
     return true;
 }
 
 void PinnedBuffer::reset() {
     if (data_ != nullptr) {
-        g_live_bytes -= capacity_;
         Pool& p = pool();
-        bool kept = false;
         {
             const std::lock_guard<std::mutex> lock(p.mutex);
-            if (p.free_bytes + capacity_ <= p.limit) {
+            const std::size_t live = g_live_bytes.load() - capacity_;
+            if (p.free_bytes + capacity_ <= p.room(live)) {
                 p.free.emplace(capacity_, data_);
                 p.free_bytes += capacity_;
-                kept = true;
+            } else {
+                // Keep the allocation charged until its release completes;
+                // another thread must not allocate that room prematurely.
+                (void)cudaFreeHost(data_);
             }
+            g_live_bytes -= capacity_;
         }
-        if (!kept) (void)cudaFreeHost(data_);
     }
     data_ = nullptr;
     bytes_ = 0;
