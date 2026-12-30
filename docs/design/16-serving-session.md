@@ -708,6 +708,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   申请 admission，所以 cap 永远拦不住它；唯一可能的拒绝是 pool 装不下 cap 声明的那一份，
   那时请求以 5xx 失败，而不是等一块没人会释放的 KV。
   **admission 先于 clone**：被拒时不必做一次 27B 全量 `clone_state`（数百 MB）再丢掉。
+- 上面是 scheduler 的 bookkeeping pool。paged backend 的实际 KV 容量另由
+  `INSTINCT_KV_ADMISSION` 把关（默认值见 [29](29-serving-build-defaults.md)）：放不下时请求
+  排队，单请求超过整个 pool 才回 503。
 - `/score` 与 MTP 仍走串行路径（各自一个 model owner），靠 `DeferredTask` 排队：executor
   一旦持有它就不再从队列取，FIFO 顺序因此保持不变。串行请求只在 `live` 为空时开跑——
   两个 model owner 同时存在会互相破坏。server gate 的 mixed-traffic leg 覆盖这条路径：

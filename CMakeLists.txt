@@ -70,7 +70,7 @@ option(INSTINCT_PROACTIVE_BACKUP "Back up full paged KV blocks after serial forw
 option(INSTINCT_KV_RESIDENCY "Manage cached prompt KV with branch residency boundaries" OFF)
 option(INSTINCT_RELOAD_TIMING "Record per-layer KV reload completion and copy counts (diagnostic)" OFF)
 option(INSTINCT_PAGEABLE_ANCHORS "Use pageable memory for synchronous fixed-state host backups" OFF)
-option(INSTINCT_KV_ADMISSION "Queue interleaved requests against the actual paged KV capacity" OFF)
+option(INSTINCT_KV_ADMISSION "Queue interleaved requests against the actual paged KV capacity" ${INSTINCT_WITH_CUDA})
 option(INSTINCT_KV_TOUCH "Refresh KV residency recency after cached-state clones" OFF)
 option(INSTINCT_KV_ADMISSION_SHARED "Credit verified physical sharing for exact cached admission" OFF)
 option(INSTINCT_KV_ADMISSION_PREFIX "Credit verified cached prefixes before fresh-token admission" OFF)

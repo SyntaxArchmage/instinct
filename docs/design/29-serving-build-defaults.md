@@ -16,8 +16,12 @@
 | `INSTINCT_WITH_FA3` | CUDA、SM90、能找到 CUTLASS headers（`CUTLASS_ROOT`，留空则取 `CROQTILE_ROOT/extern/cutlass`）时 ON |
 | `INSTINCT_KV_F16` | 与 FA3 的条件相同 |
 | `INSTINCT_WITH_CROQTILE` | 同上，且 `CROQTILE_ROOT` 指向 CroqTile checkout 时 ON |
+| `INSTINCT_KV_ADMISSION` | CUDA 时 ON |
 
-没有外部 headers 的构建（CPU、CI）默认值不变：f32 池，不编 FA3 和 CroqTile。f16 不单独跟随
+admission（机制与限制见 [cache-retention M10](../../benchmark/cache-retention.md)）不开时，24 GiB、
+并发 4 的回放请求失败；串行单次回放看不出退化。
+
+没有外部 headers 的构建（CPU、CI）前三个开关默认值不变：f32 池，不编 FA3 和 CroqTile。f16 不单独跟随
 CUDA：[08](08-kernel-module.md) (h) 记录过手写 attention 上 f16 在部分长度更慢。
 
 [21](21-kernel-dispatch.md) §6、[08](08-kernel-module.md) (h) 和
@@ -32,6 +36,8 @@ CUDA：[08](08-kernel-module.md) (h) 记录过手写 attention 上 f16 在部分
 - 默认值只在 build 目录首次 configure 时判断；之后补 `CROQTILE_ROOT` 或关 f16，需要显式改
   对应开关。
 - FA3 实例化明显增加编译时间。
+- admission 下放不下的请求排队：并发时单请求延迟和 TPOT 高于串行，一个等待容量的请求会挡住
+  它后面的队列。
 - f16 与 f32 的输出差异未测；f16 池对逐层 host image 的限制见 [28](28-capped-device-memory.md)。
 
 ## Rejected alternatives

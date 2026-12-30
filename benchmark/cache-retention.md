@@ -738,6 +738,7 @@ source、patch、binaries、manifest、correctness logs、raw 正反 A/B 与 ana
 ## M10：真实 paged KV capacity admission 与等待
 
 新增 default OFF `INSTINCT_KV_ADMISSION`，只改变 interleaved server 的 paged 请求路径。
+（2026-12-30 起 CUDA 构建默认 ON，见 [docs/design/29](../docs/design/29-serving-build-defaults.md)。）
 原 scheduler BlockManager 仍是 `context × max_concurrency` 的 bookkeeping pool；
 新增 executor gate 按 model 的真实 block geometry 与 pool capacity 检查 live claims。
 每个请求保守预留 `min(context, prompt + max_new_tokens)` 的完整 KV，再加1个 COW
