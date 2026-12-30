@@ -3611,9 +3611,13 @@ void check_gdn_batch_bitwise() {
 // full-tile grid.
 void check_prefill_batch_bitwise(const instinct::test::Bytes& weight,
                                  std::int32_t type, int out_dim, int in_dim,
-                                 int seq, const char* name) {
-    const std::vector<float> x =
+                                 int seq, const char* name,
+                                 bool positive_input = false) {
+    std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    if (positive_input) {
+        for (float& value : x) value = std::fabs(value) + 0.5f;
+    }
     const std::size_t elements = static_cast<std::size_t>(seq) * out_dim;
     instinct::test::DeviceBuffer device_weight;
     instinct::test::DeviceBuffer device_x;
@@ -3684,6 +3688,29 @@ void check_q4_1_two_lane_bitwise() {
     }
     check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ4_1, out_dim,
                                 in_dim, 32, "cuda linear q4_1 two-lane");
+    // Power-of-two scales hide contraction differences. Vary both half
+    // mantissas and use negative minima to exercise cancellation boundaries.
+    auto varied = weight;
+    const std::size_t block_bytes =
+        instinct::kernel::quant_block_bytes(instinct::kernel::kTypeQ4_1);
+    std::uint32_t seed = 12345;
+    for (std::size_t at = 0; at < varied.size(); at += block_bytes) {
+        seed = seed * 1664525u + 1013904223u;
+        const std::uint16_t scale = 0x3400u | ((seed >> 16) & 0x3ffu);
+        seed = seed * 1664525u + 1013904223u;
+        const std::uint16_t minimum = 0xb000u | ((seed >> 16) & 0x3ffu);
+        std::memcpy(varied.data() + at, &scale, sizeof(scale));
+        std::memcpy(varied.data() + at + sizeof(scale), &minimum, sizeof(minimum));
+        for (std::size_t byte = 4; byte < block_bytes; ++byte) {
+            seed = seed * 1664525u + 1013904223u;
+            varied[at + byte] = static_cast<std::uint8_t>(seed >> 24);
+        }
+    }
+    for (int seq = 2; seq <= 8; ++seq) {
+        check_prefill_batch_bitwise(varied, instinct::kernel::kTypeQ4_1, out_dim,
+                                    in_dim, seq, "cuda linear q4_1 varied scales",
+                                    true);
+    }
 }
 
 // The two-lane Q5_K decode mapping (two lanes per 32-value sub-block, 16 unit

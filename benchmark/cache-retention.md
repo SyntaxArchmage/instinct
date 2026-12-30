@@ -1545,6 +1545,64 @@ commit前没有 callable `/simplify`，做 manual fallback review；未声称执
 
 
 
+### M10：修复 Q4_1 contraction 后的128-output验证
+
+generic Q4_1 dp4a tile 现在显式使用 rounded `dot * weight_scale`，再以 min term
+`lane_sum * weight_min` 做 FMA，最后保留原 activation scale/accumulator FMA。
+仅改变 Q4_1 generic tile 的 contraction 次序，使它匹配观察到的 single-row 路径。
+未改变 Q4_0/Q5_K、GDN/attention、model state、scheduler、cache policy 或 dependencies。
+先试的另一种 dot-term FMA spelling 没有消除5个MLP/13个projection差异，未保留。
+
+真实 failing layer4 activation/weights 上，修复后三行 MLP 与 plain projection 均与原
+serial 逐字节相同；原 serial 输出不变。同一24G/pool73728、同一共享拓扑的五次3-row
+128-output teacher-forced diagnostic，全部127 steps/row 的 full logits 均与 serial
+逐字节相同，所有 candidate serial full logits 也与旧 serial 逐字节相同。2292次byte
+比较全部通过（包含 signed-zero bits）；source GPU GDN 与515个仍驻留KV blocks 的
+immutability检查继续通过。此前 row0 index31/36、row2 index23的数值分歧均消失。
+
+新增 regression data：在既有 Q4_1 single/batch test 中以固定seed变化 half scale/min
+mantissas、nibbles，并使用 positive inputs，覆盖原 power-of-two fixture 未覆盖的
+rounding/cancellation boundary。旧 kernel object 与新 test 重链接后，在width2
+bitwise gate失败；修复后完整 CUDA linear tests通过，新case widths2–8全部通过。
+前两个 synthetic versions 在旧kernel上也通过，未冒称检出；最终case才有上述负控制。
+测试比较 public single/batch behavior，没有重写 kernel 的 arithmetic 作为 expected。
+
+随后只验证同一个 server capacity/context 点，并做 reverse order，没有 sweep。
+A/B两侧都使用该 arithmetic fix，baseline SHARED/PREFIX OFF，candidate ON，其它
+flags相同；都是 frozen dirty `d2934a2` binaries，pending_dedup false。修复本身不是
+独立性能A/B，下面的收益归因于既有 M10 physical-sharing credit 的 OFF/ON。
+GPU1 UUID Guard、cap24564MiB、576blocks/73728tokens、reserve3584MiB、block128、
+entries12、maxconcurrency3、host524288；4×32K shared16K/private16K setup，前三条
+append128、128output、五个 concurrent waves，另有既有 n2/8output group control。
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| median wave makespan | 3828.937→2558.811ms（−33.17%） | 3845.304→2540.748ms（−33.93%） |
+| mean wave makespan | 3829.532→2583.071ms（−32.55%） | 3848.598→2542.512ms（−33.94%） |
+| mean request wall | 2677.426→2572.474ms（−3.92%） | 2693.629→2533.148ms（−5.96%） |
+| capacity waits | 6→0 | 6→0 |
+| completed / failed | 28/0→28/0 | 相同 |
+
+两侧全部128output与serial references一致、跨binary一致，n2groupcontrol一致，
+cache_n32896/prompt_n0及final active/queue_depth0。首轮全部28responses queue_ms之和
+与counter差异小于0.001ms。保留全部samples，包括首轮candidate2677ms波动；未删除
+outlier。mean request收益明显小于makespan收益，不把两者混用，不累加各sequence的
+reported decode时间推导batch wall。capacity仅仿真24G，compute/bandwidth仍为H800。
+
+保留 kernel correctness fix 及 regression test；M10 credit仍为default OFF prototype，
+不做standard tier/global promotion。这里只证明这一synthetic topology和128output，
+未证明所有batch组合、parked模式、FIFO fairness、Owner真实拓扑或更长decode。
+M9 worth-wait/source-abort/slot滞留、M13 mixed numerical compatibility 仍OPEN。
+
+CPU5checks、完整CUDAlinear、full-model teacherforce、两种serverorder全部通过。
+临时diagnostic instrumentation均移除。commit前无callable `/simplify`，使用manual
+fallback review并修正一处test调用换行，未冒称执行slash。
+原始numerical artifacts在`var/cache-retention/m10-long-diagnostic/`，完整性能raw、
+frozen binaries/build stamps/CMakeCache/sourcepatch及review在
+`var/cache-retention/m10-q41-long/`。
+
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1557,4 +1615,4 @@ commit前没有 callable `/simplify`，做 manual fallback review；未声称执
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
-- M10 已保留单个24G capacity queue和exact/unparked物理共享credit；fair shared workload重复两轮median约−33%，n2 control通过。fresh-prefix已验证makespan约−4%但mean request约+24%；parked、其它cache modes、pending_dedup/FIFO与更长decode correctness仍待完成。
+- M10 已保留单个24G capacity queue和exact/unparked物理共享credit；fair shared workload重复两轮median约−33%，n2 control通过。fresh-prefix已验证makespan约−4%但mean request约+24%；Q4_1 contraction修复后同点128output两种order makespan约−33%、mean request约−4%/−6%，full-logits/tokens通过；parked、其它cache modes、pending_dedup/FIFO和其它topology/更长decode仍待完成。

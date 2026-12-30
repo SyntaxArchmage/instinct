@@ -616,10 +616,12 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
                     const int dot = q4_wide_dp4a(w[r][0], w[r][1], w[r][2],
                                                  w[r][3], a0.x, a0.y, a1.x,
                                                  a1.y);
-                    sums[r][t] =
-                        fmaf(static_cast<float>(dot) * weight_scale[r] +
-                                 static_cast<float>(lane_sum) * weight_min[r],
-                             act_scale, sums[r][t]);
+                    // Match the single-row min-term contraction explicitly.
+                    // The other contraction differs at rounding boundaries.
+                    const float weighted = __fmaf_rn(
+                        static_cast<float>(lane_sum), weight_min[r],
+                        __fmul_rn(static_cast<float>(dot), weight_scale[r]));
+                    sums[r][t] = fmaf(weighted, act_scale, sums[r][t]);
                 }
             }
         } else {
