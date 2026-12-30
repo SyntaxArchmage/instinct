@@ -254,6 +254,7 @@ int main() {
         driver.cancel(*cancelled_id);
         CHECK(driver.active() == 0);
         CHECK(!driver.holds(*cancelled_id));
+        CHECK(!driver.prefill_observation(*cancelled_id).has_value());
         driver.cancel(*cancelled_id);  // no-op
         CHECK(manager.free_blocks() == kBlockCount);
 
@@ -303,7 +304,13 @@ int main() {
         const auto prefixed_id =
             driver.submit(prefix_request, &submit_error, {&*source, 1});
         CHECK(prefixed_id.has_value());
+        const auto cached_observation = driver.prefill_observation(*prefixed_id);
+        CHECK(cached_observation.has_value());
+        CHECK(cached_observation->position == static_cast<int>(long_prompt.size()));
+        CHECK(cached_observation->fresh_tokens == 0);
+        CHECK(cached_observation->elapsed_ns == 0);
         const std::vector<InterleavedResult> prefixed = drain(driver);
+        CHECK(!driver.prefill_observation(*prefixed_id).has_value());
         CHECK(prefixed.size() == 1);
         const auto serial = generate(*model, prefix_request, &error);
         CHECK(serial.has_value());
@@ -392,6 +399,22 @@ int main() {
             // One live sequence, never n -- even at a cap of one, where the
             // samples take turns on the single slot.
             CHECK(grouping.active() == 1);
+            bool observed_first_prefill = false;
+            bool observed_sample_reset = false;
+            for (int rounds = 0; rounds < 100 && !observed_sample_reset; ++rounds) {
+                InterleavedResult unfinished;
+                CHECK(grouping.run_once(&unfinished) != InterleavedEvent::Failed);
+                CHECK(unfinished.request_id < 0);
+                const auto observation = grouping.prefill_observation(*group_id);
+                CHECK(observation.has_value());
+                if (observation->fresh_tokens > 0) observed_first_prefill = true;
+                if (observed_first_prefill && observation->fresh_tokens == 0) {
+                    CHECK(observation->position == static_cast<int>(long_prompt.size()));
+                    CHECK(observation->elapsed_ns == 0);
+                    observed_sample_reset = true;
+                }
+            }
+            CHECK(observed_sample_reset);
             const std::vector<InterleavedResult> grouped = drain(grouping, 800);
             CHECK(grouped.size() == 1);
             check_group_matches(grouped.front(), *expected_group);
@@ -597,10 +620,23 @@ int main() {
             CHECK(checkpointing.request_checkpoint(*checkpoint_id, 7));
             CHECK(!checkpointing.request_checkpoint(*checkpoint_id, 0));
             CHECK(!checkpointing.request_checkpoint(*checkpoint_id, 9));
+            const auto initial_observation = checkpointing.prefill_observation(*checkpoint_id);
+            CHECK(initial_observation.has_value());
+            CHECK(initial_observation->fresh_tokens == 0);
+            InterleavedResult unfinished;
+            CHECK(checkpointing.run_once(&unfinished) != InterleavedEvent::Failed);
+            const auto observed = checkpointing.prefill_observation(*checkpoint_id);
+            CHECK(observed.has_value());
+            CHECK(observed->position == kChunk);
+            CHECK(observed->fresh_tokens == kChunk);
+            CHECK(observed->elapsed_ns > 0);
             const auto checkpoint_done = drain(checkpointing);
             CHECK(checkpoint_done.size() == 1);
             CHECK(checkpoint_done.front().results.front().tokens ==
                   expected_long->tokens);
+            CHECK(checkpoint_done.front().results.front().prefill_ns >= observed->elapsed_ns);
+            CHECK(!checkpointing.prefill_observation(*checkpoint_id).has_value());
+            CHECK(!checkpointing.prefill_observation(-1).has_value());
             const std::vector<std::pair<int, int>> expected_checkpoints{
                 {*checkpoint_id, 6}, {*checkpoint_id, 7}};
             CHECK(checkpoints == expected_checkpoints);

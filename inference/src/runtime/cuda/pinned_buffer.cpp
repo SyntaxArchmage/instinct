@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -58,9 +59,11 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
         data_ = other.data_;
         bytes_ = other.bytes_;
         capacity_ = other.capacity_;
+        pageable_ = other.pageable_;
         other.data_ = nullptr;
         other.bytes_ = 0;
         other.capacity_ = 0;
+        other.pageable_ = false;
     }
     return *this;
 }
@@ -141,8 +144,28 @@ bool PinnedBuffer::allocate(std::size_t bytes) {
     return true;
 }
 
+bool PinnedBuffer::allocate_pageable(std::size_t bytes) {
+    reset();
+    if (bytes == 0) return false;
+    void* pointer = std::malloc(bytes);
+    if (!pointer) return false;
+    data_ = pointer;
+    bytes_ = capacity_ = bytes;
+    pageable_ = true;
+    g_live_bytes += capacity_;
+    return true;
+}
+
 void PinnedBuffer::reset() {
     if (data_ != nullptr) {
+        if (pageable_) {
+            g_live_bytes -= capacity_;
+            std::free(data_);
+            data_ = nullptr;
+            bytes_ = capacity_ = 0;
+            pageable_ = false;
+            return;
+        }
         Pool& p = pool();
         {
             const std::lock_guard<std::mutex> lock(p.mutex);

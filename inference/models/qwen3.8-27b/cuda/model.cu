@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <istream>
@@ -575,6 +576,12 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     if (status != kc::Status::Ok) return fail_forward("embedding lookup failed");
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
+#ifdef INSTINCT_LAYER_RELOAD
+        if (state->paged && state->paged->reload &&
+            !state->paged->reload->wait_layer(layer)) {
+            return fail_forward("paged host layer reload failed");
+        }
+#endif
         if (binding.has_value()) {
             binding->layer = static_cast<std::uint32_t>(layer);
             status = run_device_layer<true>(
@@ -622,6 +629,12 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     }
     status = defer.finish(status);
     runtime::cuda::flush_deferred_frees();
+#ifdef INSTINCT_LAYER_RELOAD
+    if (state->paged && state->paged->reload) {
+        if (!state->paged->reload->finish()) status = kc::Status::Error;
+        state->paged->reload.reset();
+    }
+#endif
     if (status != kc::Status::Ok) {
         state->failed = true;
         return fail(error, "CUDA execution failed");
@@ -717,7 +730,7 @@ bool DeviceModel::restore_state(DeviceModelState* state,
 }
 
 bool DeviceModel::clone_state(const DeviceModelState& source,
-                              DeviceModelState* destination) const {
+                              DeviceModelState* destination, bool copy_paged_kv) const {
     if (destination == nullptr || source.failed || destination->failed ||
         source.layers.size() != layers_.size() ||
         destination->layers.size() != layers_.size() || source.length < 0) {
@@ -732,8 +745,9 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     }
     const bool src_paged = source.paged.has_value();
     const bool dst_paged = destination->paged.has_value();
+    if (!copy_paged_kv && !dst_paged) return false;
     const bool copy_dense_kv = !src_paged && !dst_paged;
-    if (src_paged != dst_paged && source.length > 0 &&
+    if (copy_paged_kv && src_paged != dst_paged && source.length > 0 &&
         !clone_mixed_kv(source, *destination)) {
         return false;
     }
@@ -765,7 +779,7 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     if (!copy_layer(source.mtp, &destination->mtp, source.mtp_length)) {
         return false;
     }
-    if (src_paged && dst_paged && source.length > 0) {
+    if (copy_paged_kv && src_paged && dst_paged && source.length > 0) {
         const auto shape = paged_pool_geometry(config_, source.paged->pool);
         if (!shape) return false;
         const DevicePagedState& src = *source.paged;
@@ -913,7 +927,18 @@ bool DeviceModel::write_host_image(std::ostream& out, const DeviceHostImage& ima
     put_layer(out, image.mtp);
     put_buffer(out, image.hidden);
     put_u64(out, image.blocks.size());
-    for (const auto& block : image.blocks) put_buffer(out, block->rows);
+    for (const auto& block : image.blocks) {
+        if (!block->extent) {
+            put_buffer(out, block->rows);
+            continue;
+        }
+        const std::size_t bytes = block->extent->size() / block->extent_blocks;
+        put_u64(out, bytes);
+        for (std::size_t slab = 0; slab < bytes / block->slab_bytes; ++slab) {
+            out.write(block->slab_data(static_cast<int>(slab)),
+                      static_cast<std::streamsize>(block->slab_bytes));
+        }
+    }
     return static_cast<bool>(out);
 }
 
@@ -977,6 +1002,36 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
          !source.paged->covers(source.length, 0))) {
         return false;
     }
+#ifdef INSTINCT_RELOAD_TIMING
+    double allocation_ms = 0, copy_ms = 0;
+    std::size_t fixed_bytes = 0;
+#endif
+    const auto allocate_fixed = [&](runtime::cuda::PinnedBuffer& buffer, std::size_t bytes) {
+#ifdef INSTINCT_RELOAD_TIMING
+        const auto started = std::chrono::steady_clock::now();
+#endif
+#ifdef INSTINCT_PAGEABLE_ANCHORS
+        const bool ok = async ? buffer.allocate(bytes) : buffer.allocate_pageable(bytes);
+#else
+        const bool ok = buffer.allocate(bytes);
+#endif
+#ifdef INSTINCT_RELOAD_TIMING
+        allocation_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        if (ok) fixed_bytes += bytes;
+#endif
+        return ok;
+    };
+    const auto download_fixed = [&](const runtime::cuda::DeviceBuffer& buffer,
+                                     runtime::cuda::PinnedBuffer& host) {
+#ifdef INSTINCT_RELOAD_TIMING
+        const auto started = std::chrono::steady_clock::now();
+#endif
+        const bool ok = buffer.download(host.data(), host.size(), async);
+#ifdef INSTINCT_RELOAD_TIMING
+        copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+#endif
+        return ok;
+    };
     const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to,
                           int copy_length) {
         const auto& attention = from.attention;
@@ -992,12 +1047,10 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
             to->kv_dim = attention.kv_dim;
         }
         if (const auto* gdn = from.gdn()) {
-            if (!to->window.allocate(gdn->window.size()) ||
-                !to->recurrent.allocate(gdn->recurrent.size()) ||
-                !gdn->window.download(to->window.data(), to->window.size(),
-                                      async) ||
-                !gdn->recurrent.download(to->recurrent.data(),
-                                         to->recurrent.size(), async)) {
+            if (!allocate_fixed(to->window, gdn->window.size()) ||
+                !allocate_fixed(to->recurrent, gdn->recurrent.size()) ||
+                !download_fixed(gdn->window, to->window) ||
+                !download_fixed(gdn->recurrent, to->recurrent)) {
                 return false;
             }
         }
@@ -1027,6 +1080,10 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
     parked.length = source.length;
     parked.mtp_length = source.mtp_length;
     parked.last_hidden_position = source.last_hidden_position;
+#ifdef INSTINCT_RELOAD_TIMING
+    std::fprintf(stderr, "GDN backup profile: bytes=%zu allocation_ms=%.6f copy_ms=%.6f async=%d\n",
+                 fixed_bytes, allocation_ms, copy_ms, async ? 1 : 0);
+#endif
     *image = std::move(parked);
     return true;
 }

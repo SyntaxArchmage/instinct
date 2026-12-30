@@ -533,6 +533,22 @@ public:
         const Session<ModelT>* session = find(request_id);
         return session == nullptr ? -1 : session->position();
     }
+    struct PrefillObservation {
+        int position;
+        std::uint32_t fresh_tokens;
+        std::uint64_t elapsed_ns;
+    };
+    // Successful model work for the running sample only; adopted tokens and
+    // acquire/checkpoint time are excluded. Counters reset at sample rollover;
+    // gone requests have no observation.
+    std::optional<PrefillObservation> prefill_observation(int request_id) const {
+        const auto request = requests_.find(request_id);
+        if (request == requests_.end()) return std::nullopt;
+        const auto slot = sessions_.find(request->second.current);
+        if (slot == sessions_.end()) return std::nullopt;
+        return PrefillObservation{slot->second.session.position(),
+                                  slot->second.prompt_fed, slot->second.prefill_ns};
+    }
     // Asks for on_checkpoint at prompt position `position`: the next prefill
     // chunk is cut to end there. False when the request is gone or that position
     // is already behind it (or at the end of the prompt, which on_prompt covers).

@@ -508,10 +508,64 @@ void check_a_pinned_parked_entry_is_not_dropped_first() {
     CHECK(cache.find(p2.data(), 8, true) == nullptr);
 }
 
+void check_exact_allocation_metadata() {
+    struct BlockModel : FakeModel {
+        // Toy owned block identities, independent of cache lookup behavior.
+        std::vector<int> allocation_blocks(const FakeState& state) const {
+            return {state.fed.begin(), state.fed.end()};
+        }
+    } model;
+    const auto a = seq(1, 4), b = seq(5, 4), c = seq(9, 4);
+    const auto put = [&](PrefillCache<BlockModel>& cache,
+                         const std::vector<std::int32_t>& prompt, bool exact = true) {
+        Session<BlockModel> session(model, 1, -1, {});
+        CHECK(session.prefill(prompt.data(), static_cast<int>(prompt.size()), true));
+        cache.store(std::move(session), prompt.data(), static_cast<int>(prompt.size()), exact);
+    };
+    PrefillCache<BlockModel> cache(1000, 2);
+    put(cache, a); put(cache, b);
+    CHECK(cache.exact_allocation_blocks(a.data(), 4) == std::vector<int>(a.begin(), a.end()));
+    CHECK(cache.exact_allocation_blocks(a.data(), 3).empty());
+    auto longer = a; longer.push_back(15);
+    CHECK(cache.exact_allocation_blocks(longer.data(), 5).empty());
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 1) == std::vector<int>(a.begin(), a.end()));
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 2) == std::vector<int>({1, 2}));
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 0).empty());
+    put(cache, c);
+    CHECK(cache.find(a.data(), 4, false) == nullptr);  // peek did not refresh LRU
+    PrefillCache<BlockModel> stale_logits(1000, 2);
+    put(stale_logits, a, false);
+    CHECK(stale_logits.exact_allocation_blocks(a.data(), 4).empty());
+    CHECK(stale_logits.prefix_allocation_blocks(a.data(), 4, 1).empty());
+    CHECK(stale_logits.prefix_allocation_blocks(longer.data(), 5, 1) == std::vector<int>(a.begin(), a.end()));
+    PrefillCache<BlockModel> deeper(1000, 4);
+    put(deeper, a);
+    auto donor = longer; donor.push_back(20);
+    auto query = longer; query.push_back(16);
+    put(deeper, donor);
+    CHECK(deeper.prefix_match_len(query.data(), 6) == 4);
+    CHECK(deeper.shared_prefix_len(query.data(), 6) == 5);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1).empty());
+    deeper.set_shared_prefix_snapshot(false);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1) == std::vector<int>(a.begin(), a.end()));
+    deeper.set_approx_mismatches(1);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1).empty());
+    PrefillCache<BlockModel> parked(1000, 1);
+    parked.set_host_budget(1000);
+    put(parked, a); put(parked, b);
+    const int reloads = model.reloads;
+    CHECK(parked.exact_allocation_blocks(a.data(), 4).empty());
+    CHECK(parked.prefix_allocation_blocks(longer.data(), 5, 1).empty());
+    CHECK(model.reloads == reloads);  // no promotion during the gate
+    FakeModel nonpaged;
+    CHECK(prefilled(nonpaged, a).allocation_blocks().empty());
+}
+
 }  // namespace
 
 int main() {
     check_longest_prefix_and_exact_only();
+    check_exact_allocation_metadata();
     check_eviction_without_host_tier();
     check_demote_then_promote_keeps_state(false);
     check_demote_then_promote_keeps_state(true);

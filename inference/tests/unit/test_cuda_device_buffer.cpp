@@ -99,6 +99,23 @@ void check_device_buffer() {
     std::vector<float> prefix(2);
     CHECK(copied.download(prefix.data(), prefix.size() * sizeof(float)));
     CHECK(prefix == std::vector<float>({4.0f, 5.0f}));
+    {
+        using instinct::runtime::cuda::PinnedBuffer;
+        const auto initial = PinnedBuffer::live_bytes();
+        PinnedBuffer host;
+        CHECK(host.allocate_pageable(bytes));
+        CHECK(host.pageable() && PinnedBuffer::live_bytes() == initial + bytes);
+        CHECK(buffer.download(host.data(), bytes));
+        const auto* values = static_cast<const float*>(host.data());
+        CHECK(std::vector<float>(values, values + source.size()) == source);
+        PinnedBuffer moved_host(std::move(host));
+        CHECK(moved_host.pageable() && host.size() == 0 && !host.pageable());
+        CHECK(PinnedBuffer::live_bytes() == initial + bytes);
+        CHECK(moved_host.allocate(bytes) && !moved_host.pageable());
+        CHECK(moved_host.allocate_pageable(bytes) && moved_host.pageable());
+        CHECK(!moved_host.allocate_pageable(0));
+        CHECK(PinnedBuffer::live_bytes() == initial);
+    }
 }
 }  // namespace
 

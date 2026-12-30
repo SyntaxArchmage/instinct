@@ -72,12 +72,31 @@ struct DeviceHostLayer {
 // serves every image that holds it.
 struct HostKvBlock {
     runtime::cuda::PinnedBuffer rows;
+    std::shared_ptr<runtime::cuda::PinnedBuffer> extent;
+    int extent_blocks = 0;
+    int extent_index = 0;
+    std::size_t slab_bytes = 0;
+
+    const char* slab_data(int slab) const {
+        return static_cast<const char*>(extent->data()) +
+               (static_cast<std::size_t>(slab) * extent_blocks + extent_index) * slab_bytes;
+    }
 };
+
+#ifdef INSTINCT_PROACTIVE_BACKUP
+struct HostKvAppendExtent {
+    std::shared_ptr<runtime::cuda::PinnedBuffer> buffer;
+    int used = 0;
+};
+#endif
 
 struct DeviceHostImage {
     std::vector<DeviceHostLayer> layers;
     // Paged KV by logical block; the layers' k and v are then empty.
     std::vector<std::shared_ptr<const HostKvBlock>> blocks;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    std::shared_ptr<HostKvAppendExtent> append_extent;
+#endif
     DeviceHostLayer mtp;
     runtime::cuda::PinnedBuffer hidden;
     int length = 0;
@@ -96,6 +115,12 @@ struct DeviceMtpWeights {
 };
 
 
+struct DevicePagedReload {
+    virtual ~DevicePagedReload() = default;
+    virtual bool wait_layer(std::size_t layer) = 0;
+    virtual bool finish() = 0;
+};
+
 // Optional paged-attention binding for the main full-attention layers. The
 // shared pool is non-owning (the caller keeps it alive); block_table is this
 // sequence's logical->physical block ids on device. The MTP draft cache stays
@@ -107,6 +132,12 @@ struct DevicePagedState {
     // per-block host<->device transfers during offload/reload.
     std::vector<int> blocks;
     DevicePagedAttentionWorkspace attention_workspace;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    std::shared_ptr<HostKvAppendExtent> append_extent;
+#endif
+#ifdef INSTINCT_LAYER_RELOAD
+    std::shared_ptr<DevicePagedReload> reload;
+#endif
 
     const int* table() const {
         return static_cast<const int*>(block_table.data());
@@ -267,7 +298,7 @@ public:
     // directly on device. Returns false on a failed/mis-sized source or
     // a device copy failure.
     bool clone_state(const DeviceModelState& source,
-                     DeviceModelState* destination) const;
+                     DeviceModelState* destination, bool copy_paged_kv = true) const;
 
     // Parks `source` in pinned host memory (the same state clone_state copies;
     // paged source rows are gathered through the block table) and rebuilds a

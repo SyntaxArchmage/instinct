@@ -99,6 +99,28 @@ struct DevicePagedKvPool {
         }
         return true;
     }
+    bool copy_extent(int first, int count, void* host, int host_blocks,
+                     int host_start, bool to_host) const {
+        if (first < 0 || count <= 0 || first > blocks - count || host == nullptr ||
+            host_start < 0 || host_start > host_blocks - count) return false;
+        const std::size_t slab_bytes = block_slab_bytes();
+        const std::size_t bytes = static_cast<std::size_t>(count) * slab_bytes;
+        std::size_t slab_index = 0;
+        for (const Layer& layer : layers) {
+            if (layer.k.size() == 0) continue;
+            for (const runtime::cuda::DeviceBuffer* slab : {&layer.k, &layer.v}) {
+                char* device = static_cast<char*>(const_cast<void*>(slab->data())) +
+                               static_cast<std::size_t>(first) * slab_bytes;
+                char* at = static_cast<char*>(host) +
+                           (slab_index * host_blocks + host_start) * slab_bytes;
+                if (cudaMemcpyAsync(to_host ? at : device, to_host ? device : at, bytes,
+                                    to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,
+                                    nullptr) != cudaSuccess) return false;
+                ++slab_index;
+            }
+        }
+        return true;
+    }
     bool has_layer(std::uint32_t layer) const {
         return layer < layers.size() && layers[layer].k.size() != 0;
     }

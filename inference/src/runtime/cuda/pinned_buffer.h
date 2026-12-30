@@ -3,7 +3,7 @@
 #include <cstddef>
 
 namespace instinct::runtime::cuda {
-// Owning page-locked host buffer. Copies between it and a DeviceBuffer run at
+// Owning host buffer, page-locked by default. Pinned copies to a DeviceBuffer run at
 // the PCIe line rate (about 57 GB/s here), against about 20 GB/s for pageable
 // memory, which is what makes parking an idle session's state in host memory
 // far cheaper than prefilling it again. Move-only.
@@ -22,6 +22,8 @@ public:
     // 160 ms for 290 MiB), so a released block goes to a process-wide free list
     // and a later request of about its size reuses it instead of pinning again.
     bool allocate(std::size_t bytes);
+    bool allocate_pageable(std::size_t bytes);
+    bool pageable() const { return pageable_; }
 
     // Bytes of released blocks the free list may keep. The default 0 frees every
     // block on release and clears any reserve budget.
@@ -33,7 +35,7 @@ public:
     static std::size_t reserve_pool(std::size_t block_bytes, std::size_t count,
                                     std::size_t budget);
     static std::size_t pool_free_bytes();
-    // Bytes of pinned blocks buffers currently hold, free list excluded.
+    // Bytes of host allocations buffers currently hold, free list excluded.
     static std::size_t live_bytes();
     void* data() { return data_; }
     const void* data() const { return data_; }
@@ -45,5 +47,6 @@ private:
     void* data_ = nullptr;
     std::size_t bytes_ = 0;     // requested size
     std::size_t capacity_ = 0;  // block size, at least bytes_
+    bool pageable_ = false;
 };
 }  // namespace instinct::runtime::cuda

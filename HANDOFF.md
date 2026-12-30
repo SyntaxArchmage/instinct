@@ -1,62 +1,115 @@
-# HANDOFF — instinct personal KV cache / paged backend
+# HANDOFF — cache retention / aggressive performance optimization
 
-最后更新：2026-12-23，lossless GDN state sharing 已启用；`approx_reuse` 单 token 差异候选不接入 serving（main）。未 push，由开发者手动 push。
+最后更新：2026-12-30。此文件位于 **instinct worktree 根目录**，不是 instinct-paper。
+当前用户已把 goal 设为 **paused**；本次只写 handoff，不继续启动实验或 commit。
 
-本文件只是状态快照，每次覆盖。设计结论与 todo 的权威来源是 `docs/design/22`、`25`、`26`、`27`，这里只给指针。
+## 最重要的用户要求：后续必须按新要求执行
 
-## 当前状态
+用户已明确纠正方向：
 
-- cron 任务已删除。
-- `.claude/worktrees/serving-radix`（分支 `serving-radix`，内容已合入 main）可以删除。
-- 旧测量脚本在 `/tmp`（`/tmp/serving_measure/`、`/tmp/ab-async/`、`/tmp/ncu_prefill/`），未入库。本轮用 `benchmark/harness/` 内的脚本；交替顺序、配置和 workload 见 22 M1，原始数据在本地 `benchmark/results/idle-prefetch/`。
+> 忽略数值问题，你跑偏了，我关注的只有性能优化。。我们已经做了正确性验证了论文里，也有数据。直接给我实现功能，优化性能！
 
-## 已完成（提交顺序）
+> 重新开goal，之前的goal让你误以为我们还要保证严格精度要求，这不对，激进才是我的要求！！
 
-- `1b9a0fa`：paged prefill walk 的 ncu 结论。见 `docs/design/26` OPEN。
-- `135365e`、`a60de24`：`shared_prefix_snapshot` 默认开启。验证与数字见 `docs/design/22`。
-- `03cbd76`：feature 盘点与 ready 判据。见 `docs/design/27`。
-- `3d547a5`：async device-to-host 原语（`DeviceBuffer::download` 的 async、`offload_state_async`）。
-- `b1daf2a`：async 降级接入 `PrefillCache` 与 `Session::offload`。
-- `0014acd`：`async_offload` config key，默认 false，需要 `kv_tier: host_offload`。A/B 结论见 `docs/design/22`（kv_tier host_offload 段）。
-- `8a62037`：补齐 async server parity；新增 `idle_prefetch`（默认 false，需要 `kv_tier: host_offload`），executor 空闲 50 ms 后只用剩余容量预取一个 MRU 条目。全量 CUDA ctest 58/58，两个 backend 的强制 offload parity 通过。3 次交替 A/B：定向命中 `prompt_ms` 中位 5.5 → 0.7 ms，但 3 次 4×4 replay 共 21 次预取、0 命中，默认不开。
-- `9a6473b`：单请求 paged split decode 的 8-split fused 和 triple-head split 在 `head_dim == 256` 时自动走 paired-key kernel。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-kv-opt/`。
-- `74ac581`：单请求 paged decode 直写 KV pool，greedy 与 serial 均跳过 append，多请求与 multi-token prefill 不变。greedy 512 / 4096 prompt 的 decode64 各快约 0.2%，验证见 `docs/design/26`，本地测量在 `/tmp/instinct-direct-kv/`。
-- `3efe8bb`：单请求 paged decode 在 prefill scratch 足够时自动复用，冷 workspace 少申请 3.02 MiB split scratch；不做额外 prompt-end launch。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-warm/`。
-- `daf8152`：`DeviceModel::clone_state` 支持 paged ↔ contiguous，按 destination binding 分派 GPU gather / scatter，MTP 与主模型 decode logits 逐位一致。验证见 `docs/design/26`。
-- `dab46ca`：CUDA `DeviceModel` 的 mixed decode batch 按 KV layout 分组执行 attention，所有 paged 行共享同一 pool，其他层保持整批执行。验证见 `docs/design/26`。
-- `556f867`：CUDA `DeviceModel` 的 clone 共享 GDN window 和 recurrent matrix，首次写入只复制 window、由 scan 读取共享 matrix。4096-token exact hit 生成 1 token 的 wall 中位下降 27%（contiguous）/ 31%（paged），4×4 replay 耗时下降 1.39% / 1.72%。见 `docs/design/26`，本地 serving A/B 在 `/tmp/instinct-gdn-cow/verified/`。
-- `approx_reuse`：同模型单 token 差异的整份 KV + GDN 替换已离线评估。1,024 个独立请求中，仅改 session ID 时文档 top-1 一致率 98.36%（门槛 99%），代码 99.14%；另有 16/16 个工具反例沿用 donor 的旧 `limit`。复现、证据范围和 gate 见 `docs/design/22`，本地数据在 `benchmark/results/approx-reuse/`。
+因此，恢复工作后：**激进实现 M1–M13，以实测性能收益取舍；不要再投入 logits、argmax margin、逐 token/full-logits 精度诊断，不要把这些当作保留优化的门槛。** 仍检查请求完成、实际 cache/workload、显存配置及资源清理，避免拿不同工作量或失败请求冒充提速。历史数值报告保留为历史资料，不再决定当前路线。
 
-## 决策与待做
+用户之前还要求：只用 idle GPU；只找一个有显存压力的24G点，不跑多点；在实验 branch commit，不 push，不动 main。当前 handoff 请求没有授权新的 commit。
 
-- 不加未实现的 `prefix_index: radix` switch；保留 `backend: paged_radix`。grouped multi-row prefill writer 无 caller，接受跳过（见 26、27）。
-- 26 的 6 项 lossless perf 候选已评估。当前范围的 `approx_reuse` 候选不进入性能 A/B，不加 config key，不把有损替换当成 exact hit。
-- 按开发者要求，不做动态 pool、KV 量化阶梯和外部缓存 adapter。
+## Worktree / branch / 状态
 
-## 已知限制
+- Worktree 名字：`cache-retention-20261229`。
+- 完整路径：`/home/albert/workspace/instinct/.claude/worktrees/cache-retention-20261229`。
+- Branch：`experiment/cache-retention-20261229`。
+- HEAD：`af82d3c996b4a9ec0c65b8e8f0360f2fcfdc17b5`。
+- Main 未动：`7921176262aec0a8600a396381ec6b89c3179df8`。
+- 当前未提交的功能实现只有3个文件：`CMakeLists.txt`、`inference/CMakeLists.txt`、`inference/models/qwen3.8-27b/cuda/attention.cu`。本 HANDOFF 也尚未提交。
+- 2026-12-23 的旧 HANDOFF 已被本快照替代；旧的 lossless/opt-in 限制不能覆盖用户最新的激进优化指令。
 
-- `idle_prefetch` 的同步 reload 开始后不可抢占；MRU 不适合所有访问顺序，不要把定向命中收益当作 replay 提升。
-- paged 路径的 `offload_state_async` 是同步回退。
-- 没有 memory pool 的设备上 `cudaFree` 会同步，async 没有收益。
-- async 模式下 `demote_ns` 只计 enqueue 时间，host tier 的 demote ms 偏低。
-- `ExecutorOptions` 与 `ServeOptions` 字段重复，留作单独的清理 commit。
+Goal 工具状态：旧 goal 目前 paused，objective 文本仍包含旧 correctness 条件。用户要求新 goal 后，已调用 `create_goal`，但工具拒绝覆盖 unfinished goal，报错 `cannot create a new goal because this thread has an unfinished goal; complete the existing goal first`。工具没有 cancel/replace 接口，不能为了换 goal 冒称旧目标完成。用户随后曾将旧 goal active，又在本次 handoff 前 paused。新执行目标已记入 `var/cache-retention/tiny-perf/objective.md` 与 `persistent-state.json`；后续以最新用户要求为准，不受旧 goal 文本误导。当前不得自行恢复 paused goal。
 
-## 验证命令（路径均在仓库内）
+## 当前已经实现、尚未 commit 的功能
 
-- 编译：`cmake --build build-cuda-release -j 32`（在仓库根目录执行）。
-- GPU 空闲检查：`nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv`，确认没有残留计算进程。
-- GPU 定向单测（在 `build-cuda-release` 目录下执行）：
-  `cd build-cuda-release && CUDA_VISIBLE_DEVICES=1 INSTINCT_TEST_MODEL=/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf ctest -R "runtime.kv_cache_config|frontend.prefill_cache|runtime.cuda_device_buffer|models.cuda_real_model"`
-- 全量 ctest（59 项，约 200 s）：同上命令去掉 `-R`。
-- parity：
-  `python3 benchmark/harness/server_parity.py --engine-build build-cuda-release --model <gguf> --prompt-tokens 512`，可加 `--kv-cache-config <cfg.json>`。
-  强制搬运：`python3 benchmark/harness/offload_parity.py --server build-cuda-release/inference/instinct-server --model <gguf> --async-offload --idle-prefetch`，加 `--paged` 复测 paged backend，去掉 `--idle-prefetch` 跑对照。
-  另有 `offload_parity.py`、`persist_parity.py`、`mechanism_checks.py`、`lpm_order.py`、`prefix_checkpoint_parity.py`、`generated_cache_parity.py`，参数都是 `--server <instinct-server> --model <gguf>`。
+`INSTINCT_TINY_PREFILL_SPLIT`：deep two-token paged prefill attention 使用现有 split/combine kernels，避免48个 query warps 串行遍历整个长 KV。
 
-## 工作规则
+- 只在原 prefill ladder 返回0、`seq == 2`、`total >= 32768`、`heads24/kv_heads4/key_length256` 时启用。
+- splits 使用现有 `decode_splits(total)`，在当前点为128。
+- 复用已有 scratch/API，没有新 kernel/dependency。
+- 当前 working diff 中 CMake default 为 `${INSTINCT_WITH_CUDA}`：CUDA build 默认 ON，CPU build 默认 OFF；显式 ON 且无 CUDA 会报配置错误。
+- `instinct_models_cuda` 得到 PUBLIC compile definition。
+- Candidate 已成功构建并冻结，当前 build cache 中该 flag 为 ON。
 
-- 讨论用中文叙述、英文术语；代码、commit、根 README 用英文。规则全文见 `AGENTS.md`。
-- 每完成一步就 commit（英文，无 AI attribution）；commit 前跑 `/simplify`。
-- 不 push，除非明确要求。
-- 不杀别人的 GPU 进程；只杀自己启动并确认归属的进程。
-- 有损项只做 opt-in；default 只在指标提升且无回退时切换。
+注意：冻结 candidate 时 option 声明还是 default OFF，但配置显式 ON；之后只把 working diff 的 default 改成 CUDA ON，运行路径没有改变。`tiny-perf/source.patch` 是冻结时版本，仍显示 default OFF；最终提交前应保存最终 diff，并重建 clean stamp。不要因旧报告里的 numerical failure 撤回这项有性能收益的实现。
+
+## 最新性能结果：一轮 reverse 已完成，正向 A/B 还缺
+
+Artifacts：`var/cache-retention/tiny-perf/`。
+
+- `base-server`：clean af82d3c 的 split OFF binary。
+- `candidate-server`：相同保留机制 + split ON binary。
+- 两侧都有已保留的 Q4_1 fix、SHARED/PREFIX admission、residency 等；只比较 tiny split。
+- `run.py` / `measure.py` / `analyze.py` 已改为 **performance-only**：没有 token/full-logits equality gate；仍保存 raw tokens，但不做数值比较。
+- 完成情况、cache_n/prompt_n、pool、capacity waits、contamination 与 cleanup 有检查。所谓 `reference` 请求保留原 workload 的 serial control traffic，不再用于精度判断。
+
+固定 workload：GPU1 UUID Guard、cap24564MiB、576 blocks / 73728 tokens、block128、reserve3584MiB、host524288、entries32、max_concurrency3；4×32K shared16K/private16K setup；5个waves只有row0每次append2 fresh，另外2条exact cached；各8output；每wave之后有3次serial control请求。没有capacity/context sweep。24G只是capacity仿真，compute/bandwidth仍为H800。
+
+第一轮正向 `base→candidate` 在任何 setup 前被 Guard 拒绝，`GPU occupied before launch`，无有效 A/B，日志在 `ab-launch.log`。原因只确认到 launch preflight occupancy，不要臆断是哪一个外部进程。shell在该命令失败后继续启动 reverse，reverse 完整成功；这是工具观察到的事实。
+
+完整 reverse：`reverse/ab.json`，顺序 **candidate→base**。
+
+| metric | OFF | ON | change |
+|---|---:|---:|---:|
+| mean wave makespan | 324.644887ms | 214.408427ms | −33.9560% |
+| median wave makespan | 313.530725ms | 197.117850ms | −37.1297% |
+| mean request wall | 314.606000ms | 204.779717ms | −34.9092% |
+| fresh mean prompt_ms | 141.809400ms | 18.018000ms | −87.2942% |
+| completed / failed / cancelled | 34 / 0 / 0 | 34 / 0 / 0 | 相同 |
+| active / queue_depth | 0 / 0 | 0 / 0 | 相同 |
+| pool_tokens / capacity_waits | 73728 / 0 | 73728 / 0 | 相同 |
+| contaminated | false | false | 相同 |
+
+OFF waves：326.515 / 363.545 / 310.639 / 313.531 / 308.995ms。
+ON waves：203.802 / 284.719 / 192.576 / 197.118 / 193.827ms。
+全部样本保留，没有删掉慢wave。当前仅有一轮reverse证据，不能写成“两种order均通过”。这些数字是本次为写handoff从完整raw读取计算，尚未汇总到 benchmark/cache-retention.md，也未 commit 当前功能。
+
+## 进程状态：已经没有本任务在跑的实验
+
+写handoff时已检查 `ps`：无 `tiny-perf` / `vram_cap.py` / `instinct-server` 本任务进程。
+统一exec session `36645` 已再次poll，terminal exit0；reverse log也明确写出 `tiny-prefill performance/completion/capacity gates passed`。
+不需要重启或等待旧handle，不杀任何外部GPU进程。没有在本次handoff之后启动GPU任务。
+
+## 恢复后直接做什么
+
+1. 等用户恢复/继续工作；遵守上面的新性能目标，不再开始数值诊断。
+2. 先核对 git status、GPU UUID/idle、当前 artifacts。保存正向首次 preflight failure 日志/空结果目录，避免覆盖；然后仅补 **正向 base→candidate** 同点实验：`python3 var/cache-retention/tiny-perf/run.py`。已成功的reverse无需因观察timeout重跑。
+3. 正向通过后运行 `python3 var/cache-retention/tiny-perf/analyze.py`，汇总两order性能；根据收益保留实现。补充 owning report `benchmark/cache-retention.md`，写清新用户判据和适用 workload。
+4. 按AGENTS要求做 `/simplify`；本环境没有callable slash，以manual fallback review记录事实，不能声称执行了slash。完成必要build/config检查后，在实验branch提交这一个优化，不push、不动main。
+5. 继续M1–M13其它功能/性能优化，按真实bottleneck与收益推进。不要把小shape精度问题重新变成阻塞项；full mixed tile等此前因precision撤回的路线，在新要求下应以性能重新判断。
+
+## 此前已保留的主要结果与剩余范围
+
+权威规划：`/home/albert/workspace/instinct-paper/notes/cache-retention-question.md`、`notes/instinct-evidence.md`。实验记录：本worktree `benchmark/cache-retention.md`。详细状态/commit/raw pointers：`var/cache-retention/persistent-state.json`。不要修改paper notes来替代实现。
+
+- M1a full-block proactive backup已保留；完整registered extent/async backup尝试过，持续端到端收益未确证，runtime已撤回。其它host layout仍有空间。
+- M3 layer reload overlap已有prototype；TTFT约−8.22%/−4.80%，首次switch问题仍OPEN。
+- M5 branch residency已接server，warm wall两轮−7.07%/−4.61%。M4固定quota虽然减少restore/copy，却未改善warm wall；onlinequota/p_b尚未完整实现。
+- M7 TOUCH `9e5389f`：同点warm wall约−5.21%/−5.09%，修复cached clone后recency不刷新问题。
+- M8 periodic checkpoint `6319a49`：cold/setup约−9.60%/−9.47%，不是稳定warm收益。
+- M9 ALIGNED `ea9a8c7`：8193 shared-new fork同点makespan约−29%，保留。M9 full cost/confidence仍OPEN，但不应继续以strict precision拖住performance。
+- M10 physical sharing credit已保留；`97221be` Q4_1 contraction fix后，128output同点两order median wave约−33%，mean request约−4%/−6%。scope是capacity scheduling/shared physical prefix，不是算术fix独立提速。
+- `64ab371`：M9 source deadline rejection，makespan约−0.92%/−1.07%，source cancellation wall约+24%；`100ce2d`补healthy source control。
+- `d9443e2`：ready waiter先cancel再检查slot，20.296→15.182s（−25.20%）；ready disconnect约290.56ms确认cleanup，3个live slots继续工作。
+- M12两版shared attention standalone性能退化，已撤回；新的调度/kernel方案仍OPEN。
+- M13原full mixed tile未完成；当前tiny-prefill split已经有新的显著性能收益。`af82d3c`以及此前tiny-q41/logits报告是旧精度路线的历史，不再作为新实现的阻止条件。
+- E2/E5真实Owner topology输入仍缺，M6外部完成/压缩信号、parked/FIFO fairness、M4 online placement、full M12/M13仍OPEN。没有宣称整个目标完成。
+
+## 固定模型、GPU与工具
+
+- Model：`/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf`。
+- SHA256：`ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d`。
+- GPU1 UUID：`GPU-cd668bc6-90b2-3a31-b90c-872725655f2d`。其它卡/外来进程不打扰。
+- Cap script：`/home/albert/workspace/instinct-paper/scripts/vram_cap.py --limit-mib 24564`。打印24562是rounding，检查exported `VRAM_CAP_MIB == 24564`。
+- Build：`var/build-cuda-croqtile-f16`，server在其 `inference/instinct-server`。
+- GPU Guard：`benchmark/harness/cache_retention_gpu.py`；fresh idle/UUID/pids preflight，cap parent PID放allowed_pids。
+- `python3`可用，`python`不可用。无新增依赖。中文prose + English technical terms，code/commit用English。
+
+该HANDOFF只是暂停快照，不能被当作“自动继续”的授权；后续从实际状态检查开始。
