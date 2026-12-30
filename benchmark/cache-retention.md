@@ -1489,6 +1489,62 @@ CPU5checks通过。相位不匹配、其它modes、source已经过boundary的fal
 接口，使用manual fallback review并处理findings，未冒称执行slash。
 
 
+### M10：128-output failure 的 GPU state 与 numerical diagnostic
+
+复现使用 `m10-shared/base-server` 的历史 frozen binary（SHA256
+`7402ad0fc0d00ecf24c2a99658be4e8c70a82a0a5dbf1eec38e6633632275d15`），
+其 SHARED credit OFF、ADMISSION/RESIDENCY/TOUCH/PAGEABLE ON；不是当前 HEAD 的 baseline。
+同一 idle GPU1 UUID Guard、cap24564MiB、576 blocks/73728 tokens、reserve3584MiB、
+block128、max concurrency3、entries12、host524288 tokens。沿用四条32K prompts 的
+shared16K/private16K setup，前三条 append128，各128 output、五个 concurrent waves。
+未增加 capacity/context 点。每个 phase 都先保存 raw 再做检查，失败数据不再丢失。
+
+前四个 waves 的 tokens 均匹配 serial reference；第五个 wave 的 row0 在 token index36
+首次不同：serial8314、concurrent13821。随后三条 post-serial 请求仍匹配原 reference。
+25 completed、0 failed/cancelled、final active/queue_depth0，全部 wave cache_n32896、
+prompt_n0。前四个 waves 的 row0 queue约2.1s，先完成的是 rows1/2；第五个 wave 中
+rows0/2先执行、row1等待。失败和 batch composition 相关，不能仅按 wave次数归因。
+旧实验第三wave失败仍有效，本轮不是声称同一个 arrival order。
+
+独立 model diagnostic 使用同一 real GGUF、128-row prefill、同一 pool/cap 与共享拓扑，
+给三行 batch 和各 serial state 输入完全相同的128个 teacher tokens，保存每步 full
+logits。source GPU GDN window/recurrent 每个 wave 前后逐字节相同；每个 wave 检查的
+515个仍驻留 source KV blocks 也逐字节相同。该检查读取实际 GPU buffers，不是只检查
+HostImage；已被 evict 的 blocks 不属于比较范围。这证明该 direct clone/decode 路径
+未改变被检查的 immutable source，不能外推所有 server 调度路径。
+
+| diagnostic | 结果 |
+|---|---|
+| initial logits argmax / serial teacher | 三行均一致；全部 serial decode teacher tokens 一致 |
+| row0 first full-logit difference | token index31，max_abs0.293736；此前30 steps 完全一致 |
+| row0 first argmax difference | index36，8314→13821，与 server failure相同 |
+| index36 margin | serial top2 0.0095768；batch reversed margin 0.0065937 |
+| 五次 fixed3-row batch | 上述首个差异位置与数值均重复 |
+| row1 | 127 steps full logits 全部逐字节一致 |
+| row2 | index23首次 float difference；没有 argmax difference |
+
+在 index31/past32926 临时 capture 每层 post-attention 与 MLP output。row0 的首个
+差异在 layer4 MLP output：输入 post-attention完全相同，输出5个float不同，max_abs
+7.45058e-9。后续放大到 logits。再取这组真实 activation 与该 GGUF layer4 MLP weights
+做独立 operator diagnostic：hidden5120/ffn17408、gate/up Q4_0、down Q4_1。
+normalized floats、SwiGLU floats、down-input q8 bytes/scales 三行均与 serial 完全相同；
+关闭 optional secondary q8 handoff 后仍有相同5个 residual output 差异。
+Q4_1 plain projection（无 residual）row0 有13个float不同、max_abs3.72529e-9，rows1/2
+完全相同。因此首个已定位机制是 Q4_1 down projection 的 single/batch arithmetic
+compatibility；不是只由 residual epilogue 或 secondary q8 fill 引起。尚未证明具体是
+哪条 compiler contraction 或 reduction 指令，不能直接归因 GDN/attention/COW。
+
+本轮没有性能 A/B、没有放宽 token gate、没有保留 guessed runtime fix。临时 layer
+instrumentation 已移除，clean retained server 重新 build，CPU五项 checks通过。
+完整 historical raw、实际GPU assertions、teacher-forced full logits、layer traces、
+MLP/q8/projection raw、source patches/binaries/manifests在
+`var/cache-retention/m10-long-diagnostic/`。下一步用该真实 failing activation 比较 Q4_1
+single/batch 的逐项 arithmetic，再验证候选 full-model128output与同点公平性能。
+
+commit前没有 callable `/simplify`，做 manual fallback review；未声称执行 slash。
+
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
