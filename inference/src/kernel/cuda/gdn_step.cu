@@ -546,8 +546,11 @@ __device__ __forceinline__ int scan_quads(
 // `full_block` says whether every column of every group is inside value_dim,
 // which is what lets both groups of a block choose one code path: they share
 // every __syncthreads, so a block that runs off the end of value_dim keeps the
-// serial fallback for all of its lanes.
-template <bool kResident, int kGroups>
+// serial fallback for all of its lanes. `kChunked` is false for the one-token
+// serial decode kernel: the quad/pair helpers are then not instantiated, so
+// their static shared arrays (26.6 KB + 6 KB) do not count against the block's
+// shared footprint and the 2 KB partials/sums are all the block carries.
+template <bool kResident, int kGroups, bool kChunked = true>
 __device__ __forceinline__ void scan_head(
     float* state, std::size_t row_base, const float* q, const float* k,
     const float* v, const float* gate, const float* beta, int tokens, int heads,
@@ -569,7 +572,7 @@ __device__ __forceinline__ void scan_head(
     if constexpr (kResident) {
         if (cached) load_state_cells(cells, state_begin, value_dim);
     }
-    if constexpr (kResident) {
+    if constexpr (kResident && kChunked) {
         if (cached && tokens > 1) {
             const int quads = scan_quads(cells, row_base, q, k, v, gate, beta,
                                          tokens, heads, head, key_head, begin,
@@ -655,7 +658,12 @@ __device__ __forceinline__ void scan_head(
 // One block per head: the block carries kScanGroups adjacent 32-column groups of
 // its head's value dimension, so the chunk coefficients are computed once for the
 // whole value block. A serial scan owns its state slice for the whole launch, so
-// it keeps the cells resident across tokens.
+// it keeps the cells resident across tokens. The one-token decode launch runs
+// the kChunked=false instantiation, whose only shared memory is the two 2 KB
+// reduction arrays: the quad/pair helpers' arrays are not emitted, so the
+// 64-block grid fits one 46-SM wave at two blocks/SM instead of 1.39 waves at
+// one. Its arithmetic is the same per-cell order, so the outputs stay bitwise.
+template <bool kChunked>
 __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 const float* __restrict__ q,
                                 const float* __restrict__ k,
@@ -675,7 +683,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
     // fallback instead of splitting cached and uncached lanes across a barrier.
     const bool full_block =
         (static_cast<int>(blockIdx.x) + 1) * kScanGroups * kColumns <= value_dim;
-    scan_head<true, kScanGroups>(
+    scan_head<true, kScanGroups, kChunked>(
         state, 0, q, k, v, gate, beta, tokens, heads,
         static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.y) % key_heads,
         key_dim, value_dim, qk_stride, v_stride, out_stride, out, column,
@@ -769,9 +777,18 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
     // correctness barrier and sits before its first global access, so a chained
     // prefill scan is result-identical to an unchained one; the trigger only
     // decides when the successor may begin, letting it start into the drain.
-    launch_chain(true, dim3(kScanBlockThreads), gdn_scan_kernel, grid, state, q,
-                 k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
-                 qk_stride, v_stride, out_stride, out);
+    // The one-token serial decode launch runs the chunked=false body (no
+    // quad/pair shared arrays), so its 64-block 3070 grid fits one 46-SM wave.
+    const auto launch = [&](auto kernel) {
+        launch_chain(true, dim3(kScanBlockThreads), kernel, grid, state, q, k, v,
+                     gate, beta, tokens, heads, key_heads, key_dim, value_dim,
+                     qk_stride, v_stride, out_stride, out);
+    };
+    if (tokens == 1) {
+        launch(gdn_scan_kernel<false>);
+    } else {
+        launch(gdn_scan_kernel<true>);
+    }
     return finish_launch();
 }
 

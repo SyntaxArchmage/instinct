@@ -5,8 +5,10 @@
 #include "cuda_fixture.h"
 #include "kernel/ops.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -447,16 +449,140 @@ void check_scan_batch_case(int batch, int heads, int key_heads, int key_dim,
     }
 }
 
+// The 9B deployed one-token decode scan (32 value heads, 16 key heads, 128x128
+// state, qk/v strides 8192 = conv_channels, out stride 4096 = d_inner): the
+// tokens == 1 launch runs the chunked=false body (2 KB shared partials/sums, no
+// quad/pair arrays), so it must stay bitwise with the contiguous-stride
+// gdn_scan(tokens = 1) on the same values.
+void check_scan_9b_strided() {
+    constexpr int kHeads = 32;
+    constexpr int kKeyHeads = 16;
+    constexpr int kKeyDim = 128;
+    constexpr int kValueDim = 128;
+    constexpr int kQkStride = 8192;   // conv_channels
+    constexpr int kVStride = 8192;
+    constexpr int kOutStride = 4096;  // d_inner
+    const std::size_t state_values =
+        static_cast<std::size_t>(kHeads) * kKeyDim * kValueDim;
+    const std::vector<float> state =
+        instinct::test::pattern(state_values, 5, 7, 13);
+    const std::vector<float> q =
+        instinct::test::pattern(static_cast<std::size_t>(kKeyHeads) * kKeyDim,
+                                3, 1, 11);
+    const std::vector<float> k =
+        instinct::test::pattern(static_cast<std::size_t>(kKeyHeads) * kKeyDim,
+                                7, 5, 17);
+    const std::vector<float> v =
+        instinct::test::pattern(static_cast<std::size_t>(kHeads) * kValueDim,
+                                2, 9, 19);
+    const std::vector<float> gate =
+        instinct::test::pattern(static_cast<std::size_t>(kHeads), 1, 3, 7);
+    const std::vector<float> beta =
+        instinct::test::pattern(static_cast<std::size_t>(kHeads), 3, 2, 5);
+    // Strided q/k/v rows with a padding tail; the out row is padded to 4096.
+    std::vector<float> q_strided(static_cast<std::size_t>(kQkStride), 0.0f);
+    std::vector<float> k_strided(static_cast<std::size_t>(kQkStride), 0.0f);
+    std::vector<float> v_strided(static_cast<std::size_t>(kVStride), 0.0f);
+    std::copy(q.begin(), q.end(), q_strided.begin());
+    std::copy(k.begin(), k.end(), k_strided.begin());
+    std::copy(v.begin(), v.end(), v_strided.begin());
+    instinct::test::DeviceBuffer device_q_strided;
+    instinct::test::DeviceBuffer device_k_strided;
+    instinct::test::DeviceBuffer device_v_strided;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_beta;
+    instinct::test::DeviceBuffer device_state[2];
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_out[2];
+    CHECK(device_q_strided.allocate(q_strided.size() * sizeof(float)));
+    CHECK(device_k_strided.allocate(k_strided.size() * sizeof(float)));
+    CHECK(device_v_strided.allocate(v_strided.size() * sizeof(float)));
+    CHECK(device_q.allocate(q.size() * sizeof(float)));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_gate.allocate(gate.size() * sizeof(float)));
+    CHECK(device_beta.allocate(beta.size() * sizeof(float)));
+    CHECK(device_out[0].allocate(static_cast<std::size_t>(kOutStride) *
+                                 sizeof(float)));
+    CHECK(device_out[1].allocate(v.size() * sizeof(float)));
+    CHECK(device_q_strided.upload(q_strided.data(),
+                                  q_strided.size() * sizeof(float)));
+    CHECK(device_k_strided.upload(k_strided.data(),
+                                  k_strided.size() * sizeof(float)));
+    CHECK(device_v_strided.upload(v_strided.data(),
+                                  v_strided.size() * sizeof(float)));
+    CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), gate.size() * sizeof(float)));
+    CHECK(device_beta.upload(beta.data(), beta.size() * sizeof(float)));
+    for (int index = 0; index < 2; ++index) {
+        CHECK(device_state[index].allocate(state.size() * sizeof(float)));
+        CHECK(device_state[index].upload(state.data(),
+                                         state.size() * sizeof(float)));
+    }
+    const auto* q_s = static_cast<const float*>(device_q_strided.data());
+    const auto* k_s = static_cast<const float*>(device_k_strided.data());
+    const auto* v_s = static_cast<const float*>(device_v_strided.data());
+    CHECK(instinct::kernel::cuda::gdn_scan(
+              static_cast<float*>(device_state[0].data()), q_s, k_s, v_s,
+              static_cast<const float*>(device_gate.data()),
+              static_cast<const float*>(device_beta.data()), 1, kHeads,
+              kKeyHeads, kKeyDim, kValueDim, kQkStride, kVStride, kOutStride,
+              static_cast<float*>(device_out[0].data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::kernel::cuda::gdn_scan(
+              static_cast<float*>(device_state[1].data()),
+              static_cast<const float*>(device_q.data()),
+              static_cast<const float*>(device_k.data()),
+              static_cast<const float*>(device_v.data()),
+              static_cast<const float*>(device_gate.data()),
+              static_cast<const float*>(device_beta.data()), 1, kHeads,
+              kKeyHeads, kKeyDim, kValueDim, kKeyHeads * kKeyDim,
+              kHeads * kValueDim, kHeads * kValueDim,
+              static_cast<float*>(device_out[1].data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    std::vector<float> state_strided(state.size());
+    std::vector<float> state_contiguous(state.size());
+    std::vector<float> out_strided(kOutStride);
+    std::vector<float> out_contiguous(v.size());
+    CHECK(device_state[0].download(state_strided.data(),
+                                   state.size() * sizeof(float)));
+    CHECK(device_state[1].download(state_contiguous.data(),
+                                   state.size() * sizeof(float)));
+    CHECK(device_out[0].download(out_strided.data(),
+                                 out_strided.size() * sizeof(float)));
+    CHECK(device_out[1].download(out_contiguous.data(),
+                                 out_contiguous.size() * sizeof(float)));
+    const bool state_bitwise = std::memcmp(state_strided.data(),
+                                           state_contiguous.data(),
+                                           state.size() * sizeof(float)) == 0;
+    const bool out_bitwise =
+        std::memcmp(out_strided.data(), out_contiguous.data(),
+                    v.size() * sizeof(float)) == 0;
+    std::printf("gdn scan 9B strided decode: state=%s out=%s\n",
+                state_bitwise ? "bitwise" : "DIFF",
+                out_bitwise ? "bitwise" : "DIFF");
+    CHECK(state_bitwise);
+    CHECK(out_bitwise);
+}
+
 void check_gdn_step() {
     check_case(2, 2, 4, 8, "cuda gdn_step partial block");
     check_case(6, 2, 4, 8, "cuda gdn_step grouped key heads");
     check_case(2, 2, 2, 512, "cuda gdn_step value_dim cap");
     check_case(2, 2, 8, 100, "cuda gdn_step partial column group");
     check_case(48, 16, 128, 128, "cuda gdn_step 27B shape");
+    check_case(32, 16, 128, 128, "cuda gdn_step 9B shape");
+    check_scan_9b_strided();
     for (int batch : {1, 2, 3, 4, 8}) {
         check_scan_batch_case(batch, 48, 16, 128, 128,
                               "cuda gdn_scan_batch 27B shape");
     }
+    check_scan_batch_case(1, 32, 16, 128, 128,
+                          "cuda gdn_scan_batch 9B shape");
     check_scan_batch_case(4, 4, 2, 128, 100,
                           "cuda gdn_scan_batch partial column group");
     check_scan_batch_case(4, 6, 2, 4, 8,
