@@ -1660,15 +1660,16 @@ __global__ void __launch_bounds__(
     chain_trigger();
 }
 
-// Multi-row warp tile for the deployed Q5_K ssm_out decode (6144-wide, 24 even
+// Multi-row warp tile for the deployed Q5_K ssm_out decode (even 256-value
 // blocks): each warp owns Rows adjacent output rows, so the per-block-pair
 // activation int4 and min-term float2 entry load once and feed every row while
 // each row decodes its own block header and qs words in the one-row block
 // order. Widths 4 and 8 run three rows per warp at a two-block launch bound;
-// width 2 keeps two rows at three blocks. The static width folds the unit
-// count, row bytes and strides; the clamp covers trailing rows through the
-// shared epilogue's row guard.
-template <int Tokens, int Rows = 2, int MinBlocks = 3>
+// width 2 keeps two rows at three blocks, and the one-token 9B ssm_out
+// (StaticInDim 4096, 16 units) runs two rows at three blocks. The static width
+// folds the unit count, row bytes and strides; the clamp covers trailing rows
+// through the shared epilogue's row guard.
+template <int Tokens, int Rows = 2, int MinBlocks = 3, int StaticInDim = 6144>
 __global__ void __launch_bounds__(kThreadsPerBlock, MinBlocks)
     linear_q5k_dp4a_rows2_kernel(const std::uint8_t* __restrict__ weight,
                                  const int8_t* __restrict__ xq,
@@ -1676,7 +1677,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, MinBlocks)
                                  int out_dim, int in_dim,
                                  EpilogueArgs epilogue, float* y) {
     chain_wait();
-    constexpr int kWidth = 6144;
+    constexpr int kWidth = StaticInDim;
     constexpr int kUnits = kWidth / Q5_KBlock::kSize;
     constexpr int kUnits32 = kWidth / kQ8BlockValues;
     constexpr std::size_t kRowBytes =
@@ -2431,8 +2432,8 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
     // four-lane body so their launch timings and accumulation order stay put.
     // The deployed decode widths have an even block count, so they run the
     // unguarded even-block specialization; odd counts keep the guard. The
-    // one-token width also folds the 9B ssm_out in_dim 4096 (16 units) into the
-    // unit count, row bytes and activation/min-term strides.
+    // one-token width folds the 9B ssm_out in_dim 4096 (16 units) into the
+    // rows2 tile's static width (two rows per warp, like the 6144 width-2 path).
     if (tokens == Tokens) {
         if constexpr (Tokens == 2 || Tokens == 4 ||
                       Tokens == kTokensPerWarp) {
@@ -2464,18 +2465,25 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
                     out_dim, in_dim, epilogue, y);
             }
         } else if constexpr (Tokens == 1) {
-            const auto launch = [&](auto kernel) {
-                launch_chain(true, kThreadsPerBlock, kernel,
-                    tile_grid<1, 1>(tokens, out_dim),
+            const auto launch = [&](auto kernel, dim3 grid) {
+                launch_chain(true, kThreadsPerBlock, kernel, grid,
                     static_cast<const std::uint8_t*>(weight), xq, min_terms,
                     out_dim, in_dim, epilogue, y);
             };
             if (in_dim == 4096) {
-                launch(linear_q5k_dp4a_kernel<1, true, true, 4096>);
+                // The 9B ssm_out: two rows per warp halve the grid (512 -> 256
+                // blocks on the 46-SM 3070; the 64-register rows2 tile fits
+                // four blocks/SM, so 1.86 -> 1.39 waves) and share the
+                // activation/min-term loads, the same row tile widths 2/4/8
+                // run at 6144.
+                launch(linear_q5k_dp4a_rows2_kernel<1, 2, 3, 4096>,
+                       tile_grid<1, 2>(tokens, out_dim));
             } else if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
-                launch(linear_q5k_dp4a_kernel<1, true, true>);
+                launch(linear_q5k_dp4a_kernel<1, true, true>,
+                       tile_grid<1, 1>(tokens, out_dim));
             } else {
-                launch(linear_q5k_dp4a_kernel<1, true>);
+                launch(linear_q5k_dp4a_kernel<1, true>,
+                       tile_grid<1, 1>(tokens, out_dim));
             }
         } else {
             launch_chain(true, kThreadsPerBlock,

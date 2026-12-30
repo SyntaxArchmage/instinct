@@ -516,8 +516,12 @@ void check_gdn_ssm_out_handoff() {
     const std::size_t elements = static_cast<std::size_t>(in_dim);
     const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
     const std::vector<float> gate = instinct::test::pattern(elements, 3, 5, 17);
-    std::vector<float> norm(size);
-    for (int i = 0; i < size; ++i) {
+    // The norm weight is read at the call's width: the (a)/(b) fill runs 48
+    // rows of `size`, and path (c) runs one row of `in_dim` (a values-only
+    // fill), so the buffer carries `in_dim` entries whose first `size` are the
+    // 128-wide pattern.
+    std::vector<float> norm(in_dim);
+    for (int i = 0; i < in_dim; ++i) {
         norm[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
     }
     const std::vector<float> residual =
@@ -3725,6 +3729,26 @@ void check_q5_k_width1_static_bitwise() {
                                         out_dim, in_dim, seq,
                                         "cuda linear q5_k width1 static4096");
         }
+    }
+    // The two-row 4096 tile with trailing rows past out_dim: the last warp's
+    // clamped row repeats the last weight row and the epilogue's row guard
+    // drops it.
+    {
+        constexpr int out_dim = 33;
+        constexpr int in_dim = 4096;
+        const auto weight = instinct::test::q5_k_data(
+            static_cast<std::size_t>(out_dim) * in_dim);
+        check_parity(weight, instinct::kernel::kTypeQ5_K, out_dim, in_dim, 1,
+                     "cuda linear q5_k width1 rows2 tail", true, kTolerance,
+                     kTolerance);
+        for (int seq = 2; seq <= 4; ++seq) {
+            check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ5_K,
+                                        out_dim, in_dim, seq,
+                                        "cuda linear q5_k width1 rows2 tail");
+        }
+        check_epilogue(weight, instinct::kernel::kTypeQ5_K, out_dim, in_dim, 1,
+                       EpilogueMode::Residual,
+                       "cuda linear q5_k width1 rows2 residual");
     }
     // Even (4 units -> <1,true,true>) and odd (3 units -> <1,true>) widths,
     // with an out_dim that leaves a partial trailing warp block.
