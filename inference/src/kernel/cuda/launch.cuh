@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include "status.h"
 
 #include <cuda_runtime.h>
@@ -58,6 +59,10 @@ namespace detail {
 // engine runs on a single device.
 inline bool programmatic_launch() {
     static const bool supported = [] {
+        // INSTINCT_NO_PDL=1 launches everything plainly, for measuring what PDL is worth.
+        if (const char* off = std::getenv("INSTINCT_NO_PDL"); off != nullptr && off[0] == '1') {
+            return false;
+        }
         int device = 0, major = 0;
         return cudaGetDevice(&device) == cudaSuccess &&
                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
