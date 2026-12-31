@@ -1011,17 +1011,26 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
     // (one per 8-token half) and its eight f32 scales. The unit loop is
     // software-pipelined one unit ahead: the next unit's set is issued before
     // the current unit's mma + fmaf chain so its ~300-cycle global latency
-    // overlaps the tensor math instead of stalling the first IMMA.
+    // overlaps the tensor math instead of stalling the first IMMA. The staged
+    // path loads the scales cooperatively per chunk (span[8] + __shfl_sync)
+    // and only prefetches the B fragments via load_b; the direct global path
+    // keeps load_act's per-unit scalar scale loads.
     struct ActUnit {
         int2 b[4];
         float s[4][2];
     };
-    const auto load_act = [&](int unit_index, ActUnit& out) {
+    const auto load_b = [&](int unit_index, int2 (&b)[4]) {
 #pragma unroll
         for (int half = 0; half < 4; ++half) {
-            out.b[half] = *reinterpret_cast<const int2*>(
+            b[half] = *reinterpret_cast<const int2*>(
                 act[half] +
                 static_cast<std::size_t>(unit_index) * Q4_0Block::kSize);
+        }
+    };
+    const auto load_act = [&](int unit_index, ActUnit& out) {
+        load_b(unit_index, out.b);
+#pragma unroll
+        for (int half = 0; half < 4; ++half) {
             out.s[half][0] = scale[half][0][unit_index];
             out.s[half][1] = scale[half][1][unit_index];
         }
@@ -1033,13 +1042,13 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
     // set and fold each per-32-block weight scale into the f32 accumulator in
     // registers. The (grp, half) order is the unpipelined loop's, so results
     // stay bitwise.
-    const auto accumulate = [&](const ActUnit& cur, int a0[2], int a1[2],
-                                int a2[2], int a3[2], const float dw0[2],
-                                const float dw1[2]) {
+    const auto accumulate = [&](const int2 (&b)[4], const float (&s)[4][2],
+                                int a0[2], int a1[2], int a2[2], int a3[2],
+                                const float dw0[2], const float dw1[2]) {
 #pragma unroll
         for (int half = 0; half < 4; ++half) {
-            const float s0 = cur.s[half][0];
-            const float s1 = cur.s[half][1];
+            const float s0 = s[half][0];
+            const float s1 = s[half][1];
 #pragma unroll
             for (int grp = 0; grp < 2; ++grp) {
                 int d0;
@@ -1047,7 +1056,7 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
                 int d2;
                 int d3;
                 mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp],
-                                a3[grp], cur.b[half].x, cur.b[half].y);
+                                a3[grp], b[half].x, b[half].y);
                 acc[grp][half][0] = fmaf(static_cast<float>(d0), dw0[grp] * s0,
                                          acc[grp][half][0]);
                 acc[grp][half][1] = fmaf(static_cast<float>(d1), dw0[grp] * s1,
@@ -1059,19 +1068,16 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
             }
         }
     };
-    // Unit 0's activation set is loaded before either loop; each unit issues
-    // the next unit's loads before its mma chain. The next unit is clamped to
-    // the last valid unit so the prefetch never reads past the q8 workspace
-    // row (the final unit's re-read is discarded on swap).
-    ActUnit cur;
-    ActUnit next;
-    load_act(0, cur);
     // Staging is legal when the row stride keeps every chunk 16-byte aligned
-    // (units % 8 == 0) and the weight buffer itself is 16-byte aligned; other
-    // shapes keep the direct global path below.
+    // (units % 8 == 0) and the weight buffer itself is 16-byte aligned; the
+    // cooperative scale span load below also needs the q8 scale base 16-byte
+    // aligned (the workspace base is 32-byte aligned, so this holds, and the
+    // check keeps the guarantee local). Other shapes keep the direct global
+    // path below.
     const bool staged =
         units % kMmaChunkUnits == 0 &&
-        (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0;
+        (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(xscale) & 15u) == 0;
     if (staged) {
         // Per-warp tile of this chunk's 32 rows, 144 bytes each (the 18-byte
         // block layout keeps the lane's qs span and its f16 scale in one
@@ -1081,6 +1087,12 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         __shared__ alignas(16) std::uint8_t tile[kMmaWarps][kMmaRows]
                                                   [kMmaChunkRowBytes];
         std::uint8_t* warp_tile = tile[warp][0];
+        // Unit 0's B fragments are loaded before the chunk loop; each unit
+        // issues the next unit's B loads before its mma chain (clamped to the
+        // last valid unit so the prefetch never reads past the q8 row).
+        int2 cur_b[4];
+        int2 next_b[4];
+        load_b(0, cur_b);
         for (int base_unit = 0; base_unit < units;
              base_unit += kMmaChunkUnits) {
             // Wait for the previous chunk's reads before refilling the tile,
@@ -1106,6 +1118,23 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
             __pipeline_commit();
             __pipeline_wait_prior(0);
             __syncwarp();
+            // Cooperative activation-scale load for this 8-unit chunk: the
+            // eight scales of a (token, chunk) are eight consecutive floats
+            // (32 bytes, one sector) at the token's row stride, so lane r
+            // loads token token_base + r's span as two float4s. Without this,
+            // every lane re-read the same token's sector once per unit (8x
+            // sector amplification). Each lane then fetches its own
+            // (half, 2t) and (half, 2t + 1) scales from the owning lane with
+            // __shfl_sync, so the scale multiply stays the in-register FFMA.
+            const int own_tok = min(token_base + lane, seq - 1);
+            const float* span_ptr =
+                xscale + static_cast<std::size_t>(own_tok) * units + base_unit;
+            const float4 span_lo = *reinterpret_cast<const float4*>(span_ptr);
+            const float4 span_hi =
+                *reinterpret_cast<const float4*>(span_ptr + 4);
+            const float span[8] = {span_lo.x, span_lo.y, span_lo.z,
+                                   span_lo.w, span_hi.x, span_hi.y,
+                                   span_hi.z, span_hi.w};
 #pragma unroll
             for (int ci = 0; ci < kMmaChunkUnits; ++ci) {
                 const int unit = base_unit + ci;
@@ -1129,9 +1158,18 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
                            a3[0], dw0[0], dw1[0]);
                 mma_load_a(sp[2], sp[3], t, aligned, a0[1], a1[1], a2[1],
                            a3[1], dw0[1], dw1[1]);
-                load_act(min(unit + 1, units - 1), next);
-                accumulate(cur, a0, a1, a2, a3, dw0, dw1);
-                cur = next;
+                float s[4][2];
+#pragma unroll
+                for (int half = 0; half < 4; ++half) {
+                    s[half][0] =
+                        __shfl_sync(0xffffffffu, span[ci], 8 * half + 2 * t);
+                    s[half][1] =
+                        __shfl_sync(0xffffffffu, span[ci], 8 * half + 2 * t + 1);
+                }
+                load_b(min(unit + 1, units - 1), next_b);
+                accumulate(cur_b, s, a0, a1, a2, a3, dw0, dw1);
+#pragma unroll
+                for (int h = 0; h < 4; ++h) cur_b[h] = next_b[h];
             }
         }
     } else {
@@ -1149,6 +1187,9 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         }
         bool aligned =
             (reinterpret_cast<std::uintptr_t>(blk[0] + 2) & 3u) == 0;
+        ActUnit cur;
+        ActUnit next;
+        load_act(0, cur);
         for (int unit = 0; unit < units; ++unit) {
             int a0[2];
             int a1[2];
@@ -1161,7 +1202,7 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
             mma_load_a(blk[2], blk[3], t, aligned, a0[1], a1[1], a2[1], a3[1],
                        dw0[1], dw1[1]);
             load_act(min(unit + 1, units - 1), next);
-            accumulate(cur, a0, a1, a2, a3, dw0, dw1);
+            accumulate(cur.b, cur.s, a0, a1, a2, a3, dw0, dw1);
             cur = next;
             aligned = !aligned;
 #pragma unroll
