@@ -1,3 +1,4 @@
 benchmark/data/agentx/** filter=lfs diff=lfs merge=lfs -text
 benchmark/data/agentx/README.md !filter !diff !merge text
 benchmark/data/agentx/fetch.sh !filter !diff !merge text
+benchmark/data/workload_a/traj.jsonl filter=lfs diff=lfs merge=lfs -text
