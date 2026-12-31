@@ -19,7 +19,10 @@ enum class Op : std::uint8_t {
 enum class Arm : std::uint8_t {
     Default = 0,
     CroqTileQ4Wgmma = 1,
-    Count = 2,
+    // Hand-written Q4_0 prefill tile on the int8 tensor pipe
+    // (mma.sync.m16n8k32), sm_86 full-rate path; design 22 section 6.
+    MmaSyncQ4Sm86 = 2,
+    Count = 3,
 };
 
 // Op-specific shape fields, in a fixed order per op. For Linear:

@@ -872,6 +872,214 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     chain_trigger();
 }
 
+// The sm_86 Q4_0 prefill tile on the int8 tensor pipe: two
+// mma.sync.m16n8k32 s8 instructions per 32-value unit and per 16-row group
+// cover 32 output rows x 16 tokens per warp. The unit's Q4_0 nibbles become
+// signed int8 in the A fragment, the q8 workspace supplies the B fragment
+// directly, and the per-32-block weight and activation scales multiply each
+// int32 dot in registers before the f32 accumulate (no shared round trip).
+// The fragment layout was probed on sm_86 (08 section 10(c)): with
+// g = lane >> 2 and t = lane & 3, A carries rows g and g + 8 at k = 4t and
+// 16 + 4t, B carries column g at the same k spans, and C carries rows g,
+// g + 8 at columns 2t and 2t + 1. The second 16-row group reuses the same B
+// fragments and activation scales, so the activation read and its scale
+// stream are amortized over 32 output rows.
+constexpr int kMmaRows = 32;
+constexpr int kMmaTokens = 16;
+constexpr int kMmaWarps = 2;
+constexpr int kMmaRowsPerBlock = kMmaRows * kMmaWarps;
+constexpr int kBlocksPerSmMma = 2;
+constexpr int kMaxMmaSeq = kMaxGridY * kMmaTokens;
+
+__device__ __forceinline__ void mma_m16n8k32_s8(int& d0, int& d1, int& d2,
+                                                int& d3, int a0, int a1, int a2,
+                                                int a3, int b0, int b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0),
+          "r"(0), "r"(0));
+#else
+    // The arm only dispatches on sm_86 devices; pre-Ampere targets never run
+    // this kernel.
+    d0 = 0;
+    d1 = 0;
+    d2 = 0;
+    d3 = 0;
+#endif
+}
+
+// One 16-row group's unit: loads the row pair and returns the packed A
+// fragments. The lane's 4-byte qs span sits at byte 2 + 4t of the 18-byte
+// block, so a block starting at a 4-byte-aligned address loads as one word
+// and the unaligned parity keeps load_q4_span's 16-bit pair.
+__device__ __forceinline__ void mma_load_a(const std::uint8_t* blk0,
+                                           const std::uint8_t* blk1, int t,
+                                           bool aligned, int& a0, int& a1,
+                                           int& a2, int& a3, float& dw0,
+                                           float& dw1) {
+    std::uint32_t qs0;
+    std::uint32_t qs1;
+    if (aligned) {
+        qs0 = *reinterpret_cast<const std::uint32_t*>(blk0 + 2 + 4 * t);
+        qs1 = *reinterpret_cast<const std::uint32_t*>(blk1 + 2 + 4 * t);
+    } else {
+        qs0 = load_q4_span(blk0 + 2 + 4 * t);
+        qs1 = load_q4_span(blk1 + 2 + 4 * t);
+    }
+    dw0 = load_f16(blk0);
+    dw1 = load_f16(blk1);
+    a0 = Q4_0Block::signed_nibbles(qs0);
+    a1 = Q4_0Block::signed_nibbles(qs1);
+    a2 = Q4_0Block::signed_nibbles(qs0 >> 4);
+    a3 = Q4_0Block::signed_nibbles(qs1 >> 4);
+}
+
+template <int MinBlocks>
+__global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
+    linear_q4_mma_sync_kernel(const std::uint8_t* __restrict__ weight,
+                              const int8_t* __restrict__ xq,
+                              const float* __restrict__ xscale, int seq,
+                              int out_dim, int in_dim, EpilogueArgs epilogue,
+                              float* __restrict__ y) {
+    chain_wait();
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    // blockIdx.x is the token tile and blockIdx.y the row block, so the token
+    // tiles of one row block are co-scheduled for L2 weight reuse.
+    const int block_row =
+        static_cast<int>(blockIdx.y) * kMmaRowsPerBlock + warp * kMmaRows;
+    if (block_row >= out_dim) {
+        chain_trigger();
+        return;
+    }
+    const int token_base = static_cast<int>(blockIdx.x) * kMmaTokens;
+    const int units = in_dim / Q4_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+    // Two 16-row groups: rows [r, r+16) and [r+16, r+32) per lane pair.
+    const int rows[4] = {block_row + g,         block_row + g + 8,
+                         block_row + 16 + g,    block_row + 24 + g};
+    const std::uint8_t* blk[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        blk[r] = weight +
+                 static_cast<std::size_t>(min(rows[r], out_dim - 1)) * row_bytes;
+    }
+    // B fragment column g is token token_base + g for the first mma and
+    // token_base + 8 + g for the second; activation scales are indexed by the
+    // output columns 2t / 2t + 1 instead. A partial last tile clamps these
+    // loads to the last valid row because its columns are not stored.
+    const int b_tok0 = min(token_base + g, seq - 1);
+    const int b_tok1 = min(token_base + 8 + g, seq - 1);
+    const int8_t* act0 = xq + static_cast<std::size_t>(b_tok0) * in_dim +
+                         q8_lane_offset(t);
+    const int8_t* act1 = xq + static_cast<std::size_t>(b_tok1) * in_dim +
+                         q8_lane_offset(t);
+    const float* scale0 =
+        xscale + static_cast<std::size_t>(min(token_base + 2 * t, seq - 1)) *
+                     units;
+    const float* scale1 =
+        xscale + static_cast<std::size_t>(min(token_base + 2 * t + 1, seq - 1)) *
+                     units;
+    const float* scale2 =
+        xscale + static_cast<std::size_t>(min(token_base + 8 + 2 * t, seq - 1)) *
+                     units;
+    const float* scale3 =
+        xscale +
+        static_cast<std::size_t>(min(token_base + 8 + 2 * t + 1, seq - 1)) *
+            units;
+    // Two 16-row groups, each with two m16n8 tiles (tokens 0..15): acc[grp]
+    // [nil][4] holds C's (row g, g+8) x (col 2t, 2t+1) for token halves 0 and 8.
+    float acc[2][2][4] = {};
+    // A row's blocks stride 18 bytes (2 mod 4), so the 4-byte qs span at
+    // blk + 2 + 4t alternates between one word load and the 16-bit pair every
+    // unit. Rows g and g+8 have the same parity, so the whole warp shares one
+    // alignment flag.
+    bool aligned =
+        (reinterpret_cast<std::uintptr_t>(blk[0] + 2) & 3u) == 0;
+    for (int unit = 0; unit < units; ++unit) {
+        int a0[2];
+        int a1[2];
+        int a2[2];
+        int a3[2];
+        float dw0[2];
+        float dw1[2];
+        mma_load_a(blk[0], blk[1], t, aligned, a0[0], a1[0], a2[0], a3[0],
+                   dw0[0], dw1[0]);
+        mma_load_a(blk[2], blk[3], t, aligned, a0[1], a1[1], a2[1], a3[1],
+                   dw0[1], dw1[1]);
+        const int2 b0 = *reinterpret_cast<const int2*>(act0);
+        const int2 b1 = *reinterpret_cast<const int2*>(act1);
+        const float s0 = *scale0;
+        const float s1 = *scale1;
+        const float s2 = *scale2;
+        const float s3 = *scale3;
+#pragma unroll
+        for (int grp = 0; grp < 2; ++grp) {
+            int d0;
+            int d1;
+            int d2;
+            int d3;
+            mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp], a3[grp],
+                            b0.x, b0.y);
+            acc[grp][0][0] = fmaf(static_cast<float>(d0), dw0[grp] * s0,
+                                  acc[grp][0][0]);
+            acc[grp][0][1] = fmaf(static_cast<float>(d1), dw0[grp] * s1,
+                                  acc[grp][0][1]);
+            acc[grp][0][2] = fmaf(static_cast<float>(d2), dw1[grp] * s0,
+                                  acc[grp][0][2]);
+            acc[grp][0][3] = fmaf(static_cast<float>(d3), dw1[grp] * s1,
+                                  acc[grp][0][3]);
+            mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp], a3[grp],
+                            b1.x, b1.y);
+            acc[grp][1][0] = fmaf(static_cast<float>(d0), dw0[grp] * s2,
+                                  acc[grp][1][0]);
+            acc[grp][1][1] = fmaf(static_cast<float>(d1), dw0[grp] * s3,
+                                  acc[grp][1][1]);
+            acc[grp][1][2] = fmaf(static_cast<float>(d2), dw1[grp] * s2,
+                                  acc[grp][1][2]);
+            acc[grp][1][3] = fmaf(static_cast<float>(d3), dw1[grp] * s3,
+                                  acc[grp][1][3]);
+        }
+        aligned = !aligned;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) blk[r] += Q4_0Block::kBytes;
+        act0 += Q4_0Block::kSize;
+        act1 += Q4_0Block::kSize;
+        scale0 += 1;
+        scale1 += 1;
+        scale2 += 1;
+        scale3 += 1;
+    }
+    const auto store = [&](int row, int col, float value) {
+        if (row >= out_dim || col >= seq) return;
+        const std::size_t index =
+            static_cast<std::size_t>(col) * out_dim + row;
+        store_epilogue(value, index, row, epilogue, y);
+    };
+    const int col0 = token_base + 2 * t;
+    const int col1 = col0 + 1;
+#pragma unroll
+    for (int grp = 0; grp < 2; ++grp) {
+        const int r0 = rows[2 * grp];
+        const int r1 = rows[2 * grp + 1];
+        store(r0, col0, acc[grp][0][0]);
+        store(r0, col1, acc[grp][0][1]);
+        store(r1, col0, acc[grp][0][2]);
+        store(r1, col1, acc[grp][0][3]);
+        store(r0, col0 + 8, acc[grp][1][0]);
+        store(r0, col1 + 8, acc[grp][1][1]);
+        store(r1, col0 + 8, acc[grp][1][2]);
+        store(r1, col1 + 8, acc[grp][1][3]);
+    }
+    chain_trigger();
+}
+
 // The MLP gate/up pair at the one-token decode width: one warp owns output row
 // o of both matrices, so the unit's weight pack of both matrices and the token
 // row's single activation unit and scale are the loop's whole input. The two
@@ -3684,16 +3892,81 @@ bool valid_epilogue(const EpilogueArgs& epilogue) {
     return false;
 }
 
+// sm_86 (compute capability 8.x) is where the mma.sync int8 tensor pipe is
+// the full-rate path; sm_90 needs wgmma, so the arm declines there and the
+// plan falls back to Default.
+bool mma_sync_device() {
+    static const bool ok = [] {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return false;
+        int major = 0;
+        int minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                   device) != cudaSuccess) {
+            return false;
+        }
+        if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                   device) != cudaSuccess) {
+            return false;
+        }
+        return major == 8 && minor == 6;
+    }();
+    return ok;
+}
+
+// The MmaSyncQ4Sm86 arm: Q4_0 weights only, 32-aligned in_dim, seq up to one
+// launch chunk. The activation is quantized into the q8 workspace (or reused
+// through a live prepared handle validated by prepared_is_live) and the
+// 32-row x 16-token warp tile runs linear_q4_mma_sync_kernel. Returns
+// Unsupported for anything else so the dispatcher keeps the Default dp4a path.
+Status mma_sync_q4_arm(const void* weight, std::int32_t w_type, const float* x,
+                       int seq, int out_dim, int in_dim,
+                       EpilogueArgs epilogue, float* y,
+                       const Q4Activation* prepared) {
+    if (w_type != kTypeQ4_0 || in_dim % Q4_0Block::kSize != 0 || seq <= 0 ||
+        seq > kMaxMmaSeq || out_dim <= 0) {
+        return Status::Unsupported;
+    }
+    if (!mma_sync_device()) return Status::Unsupported;
+    if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+        return Status::Error;
+    }
+    const bool secondary = prepared != nullptr && prepared->secondary;
+    const int8_t* q8_values =
+        secondary ? q8_secondary_workspace.values : q8_workspace.values;
+    const float* q8_scales =
+        secondary ? q8_secondary_workspace.scales : q8_workspace.scales;
+    const int row_blocks =
+        (out_dim + kMmaRowsPerBlock - 1) / kMmaRowsPerBlock;
+    const int token_tiles = (seq + kMmaTokens - 1) / kMmaTokens;
+    const dim3 grid(static_cast<unsigned>(token_tiles),
+                    static_cast<unsigned>(row_blocks));
+    launch_chain(true, dim3(kMmaWarps * 32),
+                 linear_q4_mma_sync_kernel<kBlocksPerSmMma>, grid,
+                 static_cast<const std::uint8_t*>(weight), q8_values, q8_scales,
+                 seq, out_dim, in_dim, epilogue, y);
+    return finish_launch();
+}
+
 Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, EpilogueArgs epilogue,
                        float* y, const Q4Activation* prepared = nullptr,
                        const F16Activation* prepared_f16 = nullptr) {
     if (!valid_epilogue(epilogue)) return Status::Error;
     if (!prepared_is_live(prepared, seq, in_dim)) return Status::Error;
-#if defined(INSTINCT_WITH_CROQTILE)
     const plan::Arm arm =
         plan::lookup({plan::Op::Linear, w_type, seq, out_dim, in_dim,
                       static_cast<std::int32_t>(epilogue.kind)});
+    if (arm == plan::Arm::MmaSyncQ4Sm86) {
+        const Status status =
+            mma_sync_q4_arm(weight, w_type, x, seq, out_dim, in_dim, epilogue, y,
+                            prepared);
+        if (status != Status::Unsupported) {
+            plan::note(arm);
+            return status;
+        }
+    }
+#if defined(INSTINCT_WITH_CROQTILE)
     if (arm == plan::Arm::CroqTileQ4Wgmma) {
         const Status status =
             croqtile::linear_arm(weight, w_type, x, seq, out_dim, in_dim,
@@ -3813,12 +4086,12 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
     // the fused dp4a pair: the fuse only wins while both sides are Default. Both
     // matrices share one key, so a single lookup decides it; widths the plan does
     // not register (batch and decode) keep the bitwise fused launch.
+    const plan::Arm pair_arm =
+        plan::lookup({plan::Op::Linear, kTypeQ4_0, seq, out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)});
     bool plan_pair = false;
 #if defined(INSTINCT_WITH_CROQTILE)
-    plan_pair =
-        plan::lookup({plan::Op::Linear, kTypeQ4_0, seq, out_dim, in_dim,
-                      static_cast<std::int32_t>(Epilogue::None)}) ==
-        plan::Arm::CroqTileQ4Wgmma;
+    plan_pair = pair_arm == plan::Arm::CroqTileQ4Wgmma;
     // When the plan routes both rows to the CroqTile arm, the fused pair entry
     // stages the shared activation once and runs one paired combine; it is
     // bitwise with the two arm calls and returns Unsupported for any shape it
@@ -3836,8 +4109,11 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
         }
     }
 #endif
-    if (!plan_pair && type0 == kTypeQ4_0 && type1 == kTypeQ4_0 &&
-        seq <= kMaxSeqChunk && in_dim % Q4_0Block::kSize == 0 && reusable) {
+    // A non-Default arm row keeps the two dispatches so the selected arm runs
+    // on both matrices.
+    if (!plan_pair && pair_arm == plan::Arm::Default && type0 == kTypeQ4_0 &&
+        type1 == kTypeQ4_0 && seq <= kMaxSeqChunk &&
+        in_dim % Q4_0Block::kSize == 0 && reusable) {
         const int width = pair_width(seq);
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;

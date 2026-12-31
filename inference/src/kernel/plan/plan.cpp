@@ -18,11 +18,11 @@ constexpr int kRowCount = static_cast<int>(sizeof(kRows) / sizeof(kRows[0]));
 // Rows stay in the table in every build; an arm that is not linked in this
 // build is unavailable, so the lookup falls back to Default.
 constexpr bool arm_available(Arm arm) {
+    if (arm == Arm::Default || arm == Arm::MmaSyncQ4Sm86) return true;
 #if defined(INSTINCT_WITH_CROQTILE)
-    return arm == Arm::Default || arm == Arm::CroqTileQ4Wgmma;
-#else
-    return arm == Arm::Default;
+    if (arm == Arm::CroqTileQ4Wgmma) return true;
 #endif
+    return false;
 }
 
 constexpr bool valid_arm(Arm arm) { return arm < Arm::Count; }
@@ -67,6 +67,8 @@ const char* arm_name(Arm arm) {
             return "cuda-default";
         case Arm::CroqTileQ4Wgmma:
             return "croqtile-q4-wgmma";
+        case Arm::MmaSyncQ4Sm86:
+            return "mma-sync-q4-sm86";
         case Arm::Count:
             break;
     }

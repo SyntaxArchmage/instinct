@@ -75,3 +75,29 @@ PLAN_ROW(Op::Linear, kTypeQ5_K, 16, 128, 5120, 6144, kEpilogueResidual,
 // 0.092 ms; dp4a 0.936/0.260/0.190 ms at seq 128/32/16, 0.105 ms at seq 8).
 PLAN_ROW(Op::Linear, kTypeQ4_1, 16, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
+
+// Qwen3.5-9B Q4_0 prefill rows on the sm_86 mma.sync.m16n8k32 arm (32-row x
+// 16-token warp tile, per-32-block scales folded in registers). Exact seq 128
+// (the deployed prefill chunk) only: the arm measured faster there at every
+// listed shape while losing at seq 16 and on the narrow 1024-row wk/wv pair,
+// which stays Default. Measured with the same 100-rep harness as
+// test_kernel_plan on the RTX 3070: gate 1.34x, up 1.32x, down 1.14x,
+// wq/wqkv 1.24x, wo 1.16x, z 1.12x.
+// 12288x4096 MLP gate (32 layers).
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 12288, 4096, kEpilogueNone,
+         Arm::MmaSyncQ4Sm86)
+// 12288x4096 MLP up (32 layers), SiluMul epilogue.
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 12288, 4096, kEpilogueSiluMul,
+         Arm::MmaSyncQ4Sm86)
+// 4096x12288 MLP down (32 Q4_0 layers), Residual epilogue.
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 4096, 12288, kEpilogueResidual,
+         Arm::MmaSyncQ4Sm86)
+// 8192x4096 attention wq (8 layers) and GDN wqkv (24 layers).
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 8192, 4096, kEpilogueNone,
+         Arm::MmaSyncQ4Sm86)
+// 4096x4096 attention wo (8 layers), Residual epilogue.
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 4096, 4096, kEpilogueResidual,
+         Arm::MmaSyncQ4Sm86)
+// 4096x4096 GDN z (24 layers).
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 4096, 4096, kEpilogueNone,
+         Arm::MmaSyncQ4Sm86)

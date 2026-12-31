@@ -28,11 +28,7 @@ using instinct::kernel::plan::kEpilogueNone;
 using instinct::kernel::plan::kEpilogueResidual;
 using instinct::kernel::plan::kEpilogueSiluMul;
 
-#if defined(INSTINCT_WITH_CROQTILE)
-constexpr Arm kRegisteredArm = Arm::CroqTileQ4Wgmma;
-#else
-constexpr Arm kRegisteredArm = Arm::Default;
-#endif
+constexpr Arm kMmaArm = Arm::MmaSyncQ4Sm86;
 
 // The same rows plan.cpp compiles; the lookup and timing checks below are
 // derived from this list, so a new row gets coverage automatically.
@@ -43,6 +39,48 @@ constexpr Row kRows[] = {
 #undef PLAN_ROW
 };
 
+// Whether an arm can run on the current device: `lookup` returns the row's
+// arm in every CUDA build (plan.cpp marks each registered arm available at
+// compile time), and the arm itself declines at runtime with Unsupported on a
+// device it does not cover (CroqTile needs sm_90, the mma arm sm_86), so the
+// timing/parity loop runs only where the arm actually executes.
+bool arm_runs_here(Arm arm) {
+    if (arm == Arm::Default) return true;
+    int device = 0;
+    int major = 0;
+    int minor = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                               device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                               device) != cudaSuccess) {
+        return false;
+    }
+    if (arm == Arm::CroqTileQ4Wgmma) {
+#if defined(INSTINCT_WITH_CROQTILE)
+        return major == 9 && minor == 0;
+#else
+        return false;
+#endif
+    }
+    if (arm == kMmaArm) return major == 8 && minor == 6;
+    return false;
+}
+
+// What `lookup` returns for a row's key: an arm not compiled into this build
+// is unavailable in plan.cpp and falls back to Default; the mma.sync arm is
+// built into every CUDA build and declines per device inside the arm.
+Arm expected_arm(const Row& row) {
+    if (row.arm == Arm::CroqTileQ4Wgmma) {
+#if defined(INSTINCT_WITH_CROQTILE)
+        return Arm::CroqTileQ4Wgmma;
+#else
+        return Arm::Default;
+#endif
+    }
+    return row.arm;
+}
+
 Key linear_key(std::int32_t dtype, int seq, int out_dim, int in_dim,
                int flags = 0) {
     return Key{Op::Linear, dtype, seq, out_dim, in_dim, flags};
@@ -52,7 +90,7 @@ void check_lookup() {
     using instinct::kernel::plan::lookup;
     for (const Row& row : kRows) {
         CHECK(row.key.op == Op::Linear);
-        CHECK(lookup(row.key) == kRegisteredArm);
+        CHECK(lookup(row.key) == expected_arm(row));
     }
 
     // One token below the widest row's interval, and a shape/dtype/epilogue
@@ -77,7 +115,7 @@ void check_lookup() {
     instinct::kernel::plan::set_forced_arm(Arm::Default);
     CHECK(lookup(probe) == Arm::Default);
     instinct::kernel::plan::clear_forced_arm();
-    CHECK(lookup(probe) == kRegisteredArm);
+    CHECK(lookup(probe) == expected_arm(kRows[0]));
 }
 
 void check_dispatch_counters() {
@@ -104,7 +142,6 @@ void check_dispatch_counters() {
     CHECK(plan::invocations(Arm::Default) == before + 1);
 }
 
-#if defined(INSTINCT_WITH_CROQTILE)
 Status call_case(Epilogue kind, std::int32_t dtype, int out_dim, int in_dim,
                  int seq, const void* weight, const float* x, const float* extra,
                  float* y) {
@@ -174,7 +211,7 @@ bool is_pair_key(const Key& key) {
 // timed too because it covers the pair's own dispatch fallback.
 void run_pair_at(const Row& row, int seq, bool require_win = true) {
     using namespace instinct::kernel;
-    CHECK(row.arm == Arm::CroqTileQ4Wgmma);
+    if (expected_arm(row) == Arm::Default || !arm_runs_here(row.arm)) return;
     const int out_dim = static_cast<int>(row.key.s1);
     const int in_dim = static_cast<int>(row.key.s2);
 
@@ -211,13 +248,13 @@ void run_pair_at(const Row& row, int seq, bool require_win = true) {
     plan::set_forced_arm(Arm::Default);
     CHECK(call(static_cast<float*>(dy_default0.data()),
                static_cast<float*>(dy_default1.data())) == cuda::Status::Ok);
-    plan::set_forced_arm(Arm::CroqTileQ4Wgmma);
-    const std::uint64_t arm_calls = plan::invocations(Arm::CroqTileQ4Wgmma);
+    plan::set_forced_arm(row.arm);
+    const std::uint64_t arm_calls = plan::invocations(row.arm);
     CHECK(call(static_cast<float*>(dy_arm0.data()),
                static_cast<float*>(dy_arm1.data())) == cuda::Status::Ok);
     plan::clear_forced_arm();
     // The pair entry issues one arm call per side.
-    CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == arm_calls + 2);
+    CHECK(plan::invocations(row.arm) == arm_calls + 2);
 
     std::vector<float> y_default0(static_cast<std::size_t>(seq) * out_dim);
     std::vector<float> y_default1(y_default0.size());
@@ -245,17 +282,17 @@ void run_pair_at(const Row& row, int seq, bool require_win = true) {
             return call(static_cast<float*>(dy_arm0.data()),
                         static_cast<float*>(dy_arm1.data()));
         },
-        Arm::CroqTileQ4Wgmma);
+        row.arm);
     const double default_ms = time_call(
         [&] {
             return call(static_cast<float*>(dy_default0.data()),
                         static_cast<float*>(dy_default1.data()));
         },
         Arm::Default);
-    std::printf("plan pair %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms "
+    std::printf("plan pair %d/%d/%d/%d: default=%.3f ms %s=%.3f ms "
                 "speedup=%.2fx\n",
-                seq, out_dim, in_dim, row.key.flags, default_ms, arm_ms,
-                default_ms / arm_ms);
+                seq, out_dim, in_dim, row.key.flags, default_ms,
+                plan::arm_name(row.arm), arm_ms, default_ms / arm_ms);
     if (require_win) CHECK(arm_ms <= default_ms * 1.02);
 
     // The deployed pair receives the shared activation from rms_norm_q4, so
@@ -281,17 +318,18 @@ void run_pair_at(const Row& row, int seq, bool require_win = true) {
             return call_prepared(static_cast<float*>(dy_arm0.data()),
                                  static_cast<float*>(dy_arm1.data()));
         },
-        Arm::CroqTileQ4Wgmma);
+        row.arm);
     const double prepared_default_ms = time_call(
         [&] {
             return call_prepared(static_cast<float*>(dy_default0.data()),
                                  static_cast<float*>(dy_default1.data()));
         },
         Arm::Default);
-    std::printf("plan pair prepared %d/%d/%d/%d: default=%.3f ms croqtile=%.3f "
+    std::printf("plan pair prepared %d/%d/%d/%d: default=%.3f ms %s=%.3f "
                 "ms speedup=%.2fx\n",
                 seq, out_dim, in_dim, row.key.flags, prepared_default_ms,
-                prepared_arm_ms, prepared_default_ms / prepared_arm_ms);
+                plan::arm_name(row.arm), prepared_arm_ms,
+                prepared_default_ms / prepared_arm_ms);
     // The model's pair call gets the shared prepared activation, so this is the
     // comparison the row's registration rests on.
     if (require_win) CHECK(prepared_arm_ms <= prepared_default_ms * 1.02);
@@ -321,6 +359,8 @@ void run_pair_row() {
 // checks parity against the default arm and times both arms.
 void run_case_at(const Row& row, int seq, bool require_win = true) {
     using namespace instinct::kernel;
+    const Arm arm = expected_arm(row);
+    if (arm == Arm::Default || !arm_runs_here(arm)) return;
     CHECK(row.key.op == Op::Linear);
     CHECK(row.key.dtype == kTypeQ4_0 || row.key.dtype == kTypeQ4_1 ||
           row.key.dtype == kTypeQ5_K);
@@ -367,11 +407,11 @@ void run_case_at(const Row& row, int seq, bool require_win = true) {
 
     plan::set_forced_arm(Arm::Default);
     CHECK(call(static_cast<float*>(dy_default.data())) == cuda::Status::Ok);
-    plan::set_forced_arm(Arm::CroqTileQ4Wgmma);
-    const std::uint64_t arm_calls = plan::invocations(Arm::CroqTileQ4Wgmma);
+    plan::set_forced_arm(arm);
+    const std::uint64_t arm_calls = plan::invocations(arm);
     CHECK(call(static_cast<float*>(dy_arm.data())) == cuda::Status::Ok);
     plan::clear_forced_arm();
-    CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == arm_calls + 1);
+    CHECK(plan::invocations(arm) == arm_calls + 1);
 
     std::vector<float> y_default(static_cast<std::size_t>(seq) * out_dim);
     std::vector<float> y_arm(y_default.size());
@@ -387,23 +427,22 @@ void run_case_at(const Row& row, int seq, bool require_win = true) {
     CHECK(diff <= 5e-3 * std::max(magnitude, 1.0));
 
     const double arm_ms = time_call(
-        [&] { return call(static_cast<float*>(dy_arm.data())); },
-        Arm::CroqTileQ4Wgmma);
+        [&] { return call(static_cast<float*>(dy_arm.data())); }, arm);
     const double default_ms = time_call(
         [&] { return call(static_cast<float*>(dy_default.data())); },
         Arm::Default);
-    std::printf("plan %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms speedup=%.2fx\n",
-                seq, out_dim, in_dim, row.key.flags, default_ms, arm_ms,
-                default_ms / arm_ms);
+    std::printf("plan %d/%d/%d/%d: default=%.3f ms %s=%.3f ms speedup=%.2fx\n",
+                seq, out_dim, in_dim, row.key.flags, default_ms,
+                plan::arm_name(arm), arm_ms, default_ms / arm_ms);
     if (require_win) {
         // The row exists because the arm measured faster inside this interval;
         // a 2% band keeps noise from failing the check without letting a
         // regression through. With no override, this seq must also route to the
         // arm in a real call.
         CHECK(arm_ms <= default_ms * 1.02);
-        const std::uint64_t routed = plan::invocations(Arm::CroqTileQ4Wgmma);
+        const std::uint64_t routed = plan::invocations(arm);
         CHECK(call(static_cast<float*>(dy_arm.data())) == cuda::Status::Ok);
-        CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == routed + 1);
+        CHECK(plan::invocations(arm) == routed + 1);
     }
 }
 
@@ -423,17 +462,13 @@ void run_row(const Row& row) {
     }
 }
 
-#endif
-
 }  // namespace
 
 int main() {
     return instinct::test::run_cuda_test("CUDA kernel plan", [] {
         check_lookup();
         check_dispatch_counters();
-#if defined(INSTINCT_WITH_CROQTILE)
         for (const Row& row : kRows) run_row(row);
         run_pair_row();
-#endif
     });
 }
