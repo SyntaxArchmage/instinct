@@ -1448,6 +1448,8 @@ struct ExecutorOptions {
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
     bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
     std::uint32_t approx_reuse_mismatches = 0;
+    std::uint32_t preclean_tokens = 0;
+    bool mixed_prefill = false;
 };
 
 template <typename ModelT>
@@ -1473,6 +1475,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     cache.set_approx_mismatches(static_cast<int>(options.approx_reuse_mismatches));
     cache.set_async_offload(options.async_offload);
     cache.set_host_budget(options.host_cache_tokens);
+    cache.set_preclean_tokens(options.preclean_tokens);
     if (options.schedule_lpm) {
         queue->set_ranker([&cache](const QueuedTask& task) -> std::size_t {
             const auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
@@ -1697,6 +1700,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
                                        on_prompt, max_concurrency, on_sample, on_checkpoint);
+    driver.set_mixed_prefill(options.mixed_prefill);
 #ifdef INSTINCT_KV_ADMISSION
     const auto kv_claim = [&](const instinct::frontend::GenerateQuery& query) {
         instinct::scheduler::KvClaims claims;
@@ -2180,6 +2184,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             run_serially(held.task, std::move(held.active), held.queue_ns);
             continue;
         }
+        // Idle: make the next demotions free, one entry at a time so that a
+        // request arriving now waits for at most one copy.
+        while (queue->idle_for(std::chrono::milliseconds(0)) && cache.preclean_one()) {
+        }
         if (options.idle_prefetch && cache.has_prefetch_room() &&
             queue->idle_for(std::chrono::milliseconds(50)) && cache.prefetch_one()) {
             publish_cache_gauges(cache, stats);
@@ -2220,7 +2228,16 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                      device_pool_blocks, capacity_waits);
     }
 #endif
+    if (options.mixed_prefill) {
+        std::fprintf(stderr, "instinct-server: mixed steps=%zu\n", driver.mixed_steps());
+    }
     if (options.host_cache_tokens != 0) {
+        if (options.preclean_tokens != 0) {
+            std::fprintf(stderr,
+                         "instinct-server: preclean: copies=%zu (%.1f ms) free demotions=%zu\n",
+                         cache.precleans(), static_cast<double>(cache.preclean_ns()) / 1e6,
+                         cache.preclean_hits());
+        }
         if (options.idle_prefetch) {
             std::fprintf(stderr, "instinct-server: idle prefetch: promotions=%zu hits=%zu\n",
                          cache.prefetches(), cache.prefetch_hits());
@@ -2556,6 +2573,8 @@ struct ServeOptions {
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
     bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
     std::uint32_t approx_reuse_mismatches = 0;
+    std::uint32_t preclean_tokens = 0;
+    bool mixed_prefill = false;
 };
 
 template <typename ModelT>
@@ -2682,7 +2701,9 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.semantic_pin,
                                            options.prefix_checkpoint_tokens,
                                            options.async_offload, options.idle_prefetch,
-                                           options.approx_reuse_mismatches};
+                                           options.approx_reuse_mismatches,
+                                           options.preclean_tokens,
+                                           options.mixed_prefill};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2964,7 +2985,9 @@ int main(int argc, char** argv) {
         kv_cache_config.semantic_pin,
         kv_cache_config.prefix_checkpoint_tokens,
         kv_cache_config.async_offload, kv_cache_config.idle_prefetch,
-        kv_cache_config.approx_reuse_mismatches};
+        kv_cache_config.approx_reuse_mismatches,
+        kv_cache_config.preclean_tokens,
+        kv_cache_config.mixed_prefill};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

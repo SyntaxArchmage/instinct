@@ -197,6 +197,15 @@ struct DeviceModelState {
 // norm, and lm_head. The MTP draft head is loaded when the checkpoint declares
 // nextn layers. forward() takes host tokens/logits so it matches the frontend
 // Model boundary; tokens and logits are staged through per-state device buffers.
+// A prompt chunk carried through a decode step, so that the chunk and the
+// decode rows share one pass over the row-wise weights. Paged states only.
+struct DeviceBatchLead {
+    const std::int32_t* tokens = nullptr;
+    int seq = 0;
+    DeviceModelState* state = nullptr;
+    float* logits = nullptr;  // [vocab]; null when the prompt does not end here
+};
+
 class DeviceModel {
 public:
     using Snapshot = DeviceSnapshot;
@@ -262,6 +271,15 @@ public:
                              DeviceModelState* const* states,
                              DeviceBatchState* scratch, std::int32_t* ids,
                              std::string* error = nullptr) const;
+
+    // decode_batch with `lead`'s chunk in the same forward: the attention and
+    // recurrent cores run per part, the MLPs and lm_head once over all rows.
+    bool forward_mixed(const DeviceBatchLead& lead, const std::int32_t* tokens, int batch,
+                       DeviceModelState* const* states, DeviceBatchState* scratch,
+                       float* logits, std::string* error = nullptr) const {
+        return decode_batch_impl(tokens, batch, states, scratch, logits, nullptr, error,
+                                 &lead);
+    }
 
     // One MTP draft step; mirrors the host Model::mtp_decode. Requires the
     // hidden state of the immediately preceding forward/decode. Draft tokens do
@@ -348,7 +366,8 @@ private:
     bool decode_batch_impl(const std::int32_t* tokens, int batch,
                            DeviceModelState* const* states,
                            DeviceBatchState* scratch, float* logits,
-                           std::int32_t* ids, std::string* error) const;
+                           std::int32_t* ids, std::string* error,
+                           const DeviceBatchLead* lead = nullptr) const;
     // logit_rows: 0 = none, 1 = the last token, seq = every position.
     bool run(const std::int32_t* tokens, int seq, DeviceModelState* state,
              int logit_rows, float* logits, std::string* error) const;

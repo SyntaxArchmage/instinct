@@ -31,6 +31,18 @@ struct has_batch_argmax<
            std::declval<typename M::BatchState*>(),
            std::declval<std::int32_t*>(), std::declval<std::string*>()))>>
     : std::true_type {};
+
+// A model may carry a prompt chunk through a decode step.
+template <typename M, typename = void>
+struct has_forward_mixed : std::false_type {};
+template <typename M>
+struct has_forward_mixed<
+    M, std::void_t<decltype(std::declval<const M&>().forward_mixed(
+           std::declval<const std::int32_t*>(), 0, std::declval<typename Session<M>::State*>(),
+           std::declval<float*>(), std::declval<const std::int32_t*>(), 0,
+           std::declval<typename Session<M>::State* const*>(),
+           std::declval<typename M::BatchState*>(), std::declval<float*>(),
+           std::declval<std::string*>()))>> : std::true_type {};
 }  // namespace detail
 
 // What one driver call did. run_once() can return Finished/Cancelled for its
@@ -328,8 +340,24 @@ public:
             }
         };
 
+        // A group with one prompt chunk and some decodes can run as one forward.
+        const scheduler::WorkItem* lead = nullptr;
+        if constexpr (detail::has_forward_mixed<ModelT>::value) {
+            if (mixed_prefill_) {
+                int chunks = 0, decodes = 0;
+                for (const scheduler::WorkItem& item : group_) {
+                    if (item.kind == scheduler::WorkItem::Kind::Prefill) {
+                        ++chunks;
+                        lead = &item;
+                    } else {
+                        ++decodes;
+                    }
+                }
+                if (chunks != 1 || decodes == 0) lead = nullptr;
+            }
+        }
         for (const scheduler::WorkItem& item : group_) {
-            if (item.kind != scheduler::WorkItem::Kind::Prefill) continue;
+            if (item.kind != scheduler::WorkItem::Kind::Prefill || &item == lead) continue;
             collect(feed_prefill(item, error));
         }
 
@@ -358,6 +386,7 @@ public:
             pending_.push_back({item, step});
         }
         if (pending_.empty()) {
+            if (lead != nullptr) collect(feed_prefill(*lead, error));
             return failed ? InterleavedEvent::Failed
                           : InterleavedEvent::Progressed;
         }
@@ -371,7 +400,15 @@ public:
                            sessions_.end();
                 }),
             pending_.end());
+        if (lead != nullptr) {
+            auto entry = slot_for(lead->sequence_id);
+            if (cancel_ && cancel_(entry->second.request->id)) {
+                collect(end_item(entry, *entry->second.request, FinishReason::Cancelled));
+                lead = nullptr;
+            }
+        }
         if (pending_.empty()) {
+            if (lead != nullptr) collect(feed_prefill(*lead, error));
             return failed ? InterleavedEvent::Failed
                           : InterleavedEvent::Progressed;
         }
@@ -381,7 +418,7 @@ public:
         // for no sharing. A greedy token is the exception: the device argmax
         // tail costs one setup pass and saves the 1 MB logits D2H plus the
         // host scan, so it goes through decode_batch_argmax(1) instead.
-        if (pending_.size() == 1) {
+        if (pending_.size() == 1 && lead == nullptr) {
             const PendingDecode& pending = pending_.front();
             auto entry = slot_for(pending.item.sequence_id);
             Request& request = *entry->second.request;
@@ -431,7 +468,7 @@ public:
         }
         const int batch = static_cast<int>(batch_states_.size());
         const bool use_argmax =
-            all_greedy && detail::has_batch_argmax<ModelT>::value;
+            lead == nullptr && all_greedy && detail::has_batch_argmax<ModelT>::value;
         const std::size_t needed =
             static_cast<std::size_t>(batch) * static_cast<std::size_t>(vocab_);
         if (!use_argmax && batch_logits_.size() < needed) {
@@ -449,7 +486,20 @@ public:
                     &batch_scratch_, batch_ids_.data(), error);
             }
         }
-        if (!ok && !use_argmax) {
+        if constexpr (detail::has_forward_mixed<ModelT>::value) {
+            if (lead != nullptr) {
+                auto entry = slot_for(lead->sequence_id);
+                Request& request = *entry->second.request;
+                Session<ModelT>& session = entry->second.session;
+                const bool last = lead->prompt_offset + lead->tokens == request.prompt_length();
+                ok = model_.forward_mixed(
+                    request.prompt.data() + lead->prompt_offset, lead->tokens, session.prefill_state(),
+                    last ? session.prompt_logits() : nullptr, batch_tokens_.data(), batch,
+                    batch_states_.data(), &batch_scratch_, batch_logits_.data(), error);
+                ++mixed_steps_;
+            }
+        }
+        if (!ok && !use_argmax && lead == nullptr) {
             ok = model_.decode_batch(
                 batch_tokens_.data(), batch, batch_states_.data(),
                 &batch_scratch_, batch_logits_.data(), error);
@@ -458,6 +508,10 @@ public:
         if (!ok) {
             const std::string message =
                 message_of(error, "batch decode failed");
+            if (lead != nullptr) {
+                auto entry = slot_for(lead->sequence_id);
+                collect(end_item(entry, *entry->second.request, FinishReason::Cancelled));
+            }
             for (const PendingDecode& pending : pending_) {
                 auto entry = sessions_.find(pending.item.sequence_id);
                 if (entry == sessions_.end()) continue;
@@ -488,6 +542,14 @@ public:
                 continue;
             }
             collect(post_token(entry, pending_[row].item, pending_[row].step));
+        }
+        if (lead != nullptr && sessions_.count(lead->sequence_id) != 0) {
+            auto entry = slot_for(lead->sequence_id);
+            const Request& request = *entry->second.request;
+            const bool ok_chunk = entry->second.session.commit_prefill(
+                request.prompt.data() + lead->prompt_offset, lead->tokens,
+                lead->prompt_offset + lead->tokens == request.prompt_length(), error);
+            collect(finish_prefill(*lead, ok_chunk, batch_ns, error));
         }
         return failed ? InterleavedEvent::Failed
                       : InterleavedEvent::Progressed;
@@ -521,6 +583,10 @@ public:
         }
         requests_.erase(request_entry);
     }
+
+    // Carry a lone prompt chunk through the decode step it shares a group with.
+    void set_mixed_prefill(bool on) { mixed_prefill_ = on; }
+    std::size_t mixed_steps() const { return mixed_steps_; }
 
     // Live sequences, which is what the executor's admission cap bounds: a
     // group holds one at a time, not one per sample. A request is always either
@@ -822,10 +888,20 @@ private:
         const bool ok = slot.session.prefill(
             request.prompt.data() + item.prompt_offset, item.tokens, last,
             error);
+        return finish_prefill(item, ok, elapsed_ns(started), error);
+    }
+
+    // What follows a chunk's forward, however it was run.
+    ItemOutcome finish_prefill(const scheduler::WorkItem& item, bool ok, std::uint64_t ns,
+                               std::string* error) {
+        auto entry = slot_for(item.sequence_id);
+        Request& request = *entry->second.request;
+        Slot& slot = entry->second;
+        const bool last = item.prompt_offset + item.tokens == request.prompt_length();
         // Only a completed call is charged: a failed chunk is discarded, so its
         // time must not be observable.
         if (ok) {
-            slot.prefill_ns += elapsed_ns(started);
+            slot.prefill_ns += ns;
             slot.prompt_fed += item.tokens;
         }
         if (!ok) {
@@ -968,6 +1044,8 @@ private:
     int next_request_id_ = 0;
     int max_batch_;
     int vocab_;
+    bool mixed_prefill_ = false;
+    std::size_t mixed_steps_ = 0;
     typename ModelT::BatchState batch_scratch_;
     std::vector<float> batch_logits_;
     std::vector<std::int32_t> batch_ids_;

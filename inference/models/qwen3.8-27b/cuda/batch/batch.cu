@@ -23,7 +23,8 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                                     DeviceModelState* const* states,
                                     DeviceBatchState* scratch, float* logits,
                                     std::int32_t* ids,
-                                    std::string* error) const {
+                                    std::string* error,
+                                    const DeviceBatchLead* lead) const {
     if (tokens == nullptr || states == nullptr || scratch == nullptr ||
         (logits == nullptr) == (ids == nullptr) || batch <= 0) {
         return fail(error, "invalid tokens, states, scratch, output, or batch");
@@ -78,6 +79,28 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         }
     }
 
+    if (lead != nullptr) {
+        const DeviceModelState* state = lead->state;
+        if (ids != nullptr || lead->tokens == nullptr || lead->seq <= 0 || state == nullptr ||
+            state->failed || state->layers.size() != layers_.size() || !state->paged ||
+            paged_count != batch || state->paged->pool != paged_pool ||
+            static_cast<std::int64_t>(state->length) + lead->seq > context ||
+            !state->paged->covers(state->length, lead->seq)) {
+            return fail(error, "invalid prompt chunk for a mixed step");
+        }
+        for (int t = 0; t < lead->seq; ++t) {
+            if (lead->tokens[t] < 0 || lead->tokens[t] >= vocab) {
+                return fail(error, "token out of range in the prompt chunk");
+            }
+        }
+        paged_offset.reset();
+    }
+    const int lead_rows = lead != nullptr ? lead->seq : 0;
+    const int total_rows = lead_rows + batch;
+    // lm_head also takes the chunk's last row, which sits just before the
+    // decode rows.
+    const int lead_output = lead != nullptr && lead->logits != nullptr ? 1 : 0;
+
     const int dense_count = batch - paged_count;
     const bool mixed = dense_count > 0 && paged_count > 0;
     DeviceModelState* grouped_states[kc::kBatchKernelMax];
@@ -100,7 +123,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     auto* attention_workspace = &scratch->attention_workspace;
     auto* gdn_workspace = &scratch->gdn_workspace;
     auto* mlp_workspace = &scratch->mlp_workspace;
-    if (paged_offset && attention_shape) {
+    if (paged_offset && attention_shape && lead == nullptr) {
         auto& session = states[0]->paged->attention_workspace.attention;
         if (session.can_reuse_prefill_for_decode(*attention_shape)) {
             attention_workspace = &session;
@@ -109,25 +132,35 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         }
     }
     const std::size_t hidden_bytes =
-        static_cast<std::size_t>(batch) * hidden * sizeof(float);
+        static_cast<std::size_t>(total_rows) * hidden * sizeof(float);
     const std::size_t token_bytes =
-        static_cast<std::size_t>(batch) * sizeof(std::int32_t);
+        static_cast<std::size_t>(total_rows) * sizeof(std::int32_t);
     const std::size_t logits_bytes =
         static_cast<std::size_t>(batch) * vocab * sizeof(float);
+    const std::size_t device_logits_bytes =
+        static_cast<std::size_t>(batch + lead_output) * vocab * sizeof(float);
     if (!scratch->tokens.reserve(token_bytes) ||
         !scratch->hidden.reserve(hidden_bytes) ||
         !scratch->post_attn.reserve(hidden_bytes) ||
         !scratch->normed.reserve(hidden_bytes) ||
-        !scratch->logits.reserve(logits_bytes) ||
-        !mlp_workspace->reserve(batch, hidden, ffn)) {
+        !scratch->logits.reserve(device_logits_bytes) ||
+        !mlp_workspace->reserve(total_rows, hidden, ffn)) {
         return fail(error, "cannot reserve batch buffers");
     }
-    if (!scratch->tokens.upload(tokens, token_bytes)) {
+    std::vector<std::int32_t> all_tokens;
+    if (lead != nullptr) {
+        all_tokens.assign(lead->tokens, lead->tokens + lead_rows);
+        all_tokens.insert(all_tokens.end(), tokens, tokens + batch);
+    }
+    if (!scratch->tokens.upload(lead != nullptr ? all_tokens.data() : tokens, token_bytes)) {
         return fail(error, "cannot upload batch tokens");
     }
 
-    float* hidden_rows = static_cast<float*>(scratch->hidden.data());
-    float* post_attn = static_cast<float*>(scratch->post_attn.data());
+    // The chunk's rows come first; `hidden_rows` and `post_attn` are the decode rows.
+    float* all_hidden = static_cast<float*>(scratch->hidden.data());
+    float* all_post_attn = static_cast<float*>(scratch->post_attn.data());
+    float* hidden_rows = all_hidden + static_cast<std::size_t>(lead_rows) * hidden;
+    float* post_attn = all_post_attn + static_cast<std::size_t>(lead_rows) * hidden;
     float* normed = static_cast<float*>(scratch->normed.data());
     float* logits_dev = static_cast<float*>(scratch->logits.data());
     runtime::cuda::DeferredFreeScope deferred_frees;
@@ -136,6 +169,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         // A failure may have advanced some sequences' KV/GDN state past the
         // point a retry could resume. Mark every state in the batch invalid.
         for (int index = 0; index < batch; ++index) states[index]->failed = true;
+        if (lead != nullptr) lead->state->failed = true;
         (void)defer.finish(kc::Status::Error);
         runtime::cuda::flush_deferred_frees();
         return fail(error, std::move(message));
@@ -143,8 +177,8 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
 
     kc::Status status = kc::embedding_lookup(
         embedding_.data(), embedding_.type(),
-        static_cast<const std::int32_t*>(scratch->tokens.data()), batch, hidden,
-        hidden_rows);
+        static_cast<const std::int32_t*>(scratch->tokens.data()), total_rows, hidden,
+        all_hidden);
     if (status != kc::Status::Ok) return fail_batch("embedding lookup failed");
 
     scratch->gdn_states.resize(static_cast<std::size_t>(batch));
@@ -160,6 +194,26 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     scratch->gdn_group_calls = 0;
     scratch->attention_group_calls = 0;
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
+        if (lead != nullptr) {
+            DeviceModelState& state = *lead->state;
+#ifdef INSTINCT_LAYER_RELOAD
+            if (state.paged->reload && !state.paged->reload->wait_layer(layer)) {
+                return fail_batch("paged host layer reload failed");
+            }
+#endif
+            status = layers_[layer].attention.has_value()
+                         ? full_attention_block_paged(
+                               config_, *layers_[layer].attention, rope_, all_hidden, lead_rows,
+                               state.length, state.paged->pool,
+                               static_cast<std::uint32_t>(layer), state.paged->table(),
+                               &state.paged->attention_workspace, all_post_attn)
+                         : gdn_block(config_, *layers_[layer].gdn, all_hidden, lead_rows,
+                                     state.length, state.layers[layer].writable_gdn(),
+                                     &state.gdn_workspace, all_post_attn);
+            if (status != kc::Status::Ok) {
+                return fail_batch("prompt chunk layer " + std::to_string(layer) + " failed");
+            }
+        }
         if (layers_[layer].attention.has_value()) {
             if (!attention_shape) return fail_batch("invalid attention shape");
             const AttentionGeometry& dims = *attention_shape;
@@ -253,18 +307,18 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         }
         // One weight pass serves the whole batch: the row-wise MLP is where
         // multi-session decode stops paying a full model read per sequence.
-        status = swiglu_mlp_block(config_, layers_[layer].mlp, post_attn, batch,
-                                  mlp_workspace, hidden_rows);
+        status = swiglu_mlp_block(config_, layers_[layer].mlp, all_post_attn, total_rows,
+                                  mlp_workspace, all_hidden);
         if (status != kc::Status::Ok) {
             return fail_batch("mlp layer " + std::to_string(layer) + " failed");
         }
     }
 
-    status = kc::rms_norm(hidden_rows,
+    status = kc::rms_norm(hidden_rows - static_cast<std::size_t>(lead_output) * hidden,
                           static_cast<const float*>(output_norm_.data()),
-                          batch, hidden, config_.rms_epsilon, normed);
+                          batch + lead_output, hidden, config_.rms_epsilon, normed);
     if (status != kc::Status::Ok) return fail_batch("output norm failed");
-    status = lm_head(normed, batch, logits_dev);
+    status = lm_head(normed, batch + lead_output, logits_dev);
     if (status != kc::Status::Ok) return fail_batch("lm_head failed");
     std::size_t id_bytes = 0;
     if (ids != nullptr) {
@@ -290,6 +344,18 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         for (int index = 0; index < batch; ++index) {
             ids[mixed ? original_row[index] : index] = host[index];
         }
+    } else if (lead_output != 0) {
+        // Row 0 is the chunk's; its normed hidden is what a draft head reads next.
+        const std::size_t width = static_cast<std::size_t>(vocab);
+        std::vector<float> host((static_cast<std::size_t>(batch) + 1) * width);
+        const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(float);
+        if (!scratch->logits.download(host.data(), device_logits_bytes) ||
+            !lead->state->hidden_b.reserve(row_bytes) ||
+            !lead->state->hidden_b.copy_range_from(scratch->normed, 0, row_bytes)) {
+            return fail_batch("cannot download batch logits");
+        }
+        std::copy(host.begin(), host.begin() + width, lead->logits);
+        std::copy(host.begin() + width, host.end(), logits);
     } else if (!scratch->logits.download(logits, logits_bytes)) {
         return fail_batch("cannot download batch logits");
     } else if (mixed) {
@@ -304,6 +370,16 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         }
     }
     for (int index = 0; index < batch; ++index) ++states[index]->length;
+    if (lead != nullptr) {
+#ifdef INSTINCT_LAYER_RELOAD
+        if (lead->state->paged->reload) {
+            if (!lead->state->paged->reload->finish()) return fail_batch("layer reload failed");
+            lead->state->paged->reload.reset();
+        }
+#endif
+        lead->state->length += lead_rows;
+        if (lead_output != 0) lead->state->last_hidden_position = lead->state->length - 1;
+    }
     return true;
 }
 bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,

@@ -144,6 +144,12 @@ public:
                              State* const* states, BatchState* scratch,
                              std::int32_t* ids,
                              std::string* error = nullptr) const;
+    // decode_batch carrying `seq` prompt tokens of `lead` in the same forward;
+    // `lead_logits` is null unless the chunk ends the prompt.
+    bool forward_mixed(const std::int32_t* lead_tokens, int seq, State* lead,
+                       float* lead_logits, const std::int32_t* tokens, int batch,
+                       State* const* states, BatchState* scratch, float* logits,
+                       std::string* error = nullptr) const;
     bool mtp_decode(std::int32_t token, State* state, float* logits,
                     std::string* error = nullptr) const;
     bool has_draft_head() const { return model_.has_draft_head(); }
@@ -623,6 +629,31 @@ inline bool PagedDeviceModel::decode_batch_argmax(
     if (!prepare_batch(states, batch, devices, error)) return false;
     return model_.decode_batch_argmax(tokens, batch, devices, scratch, ids,
                                       error);
+}
+
+inline bool PagedDeviceModel::forward_mixed(
+    const std::int32_t* lead_tokens, int seq, State* lead, float* lead_logits,
+    const std::int32_t* tokens, int batch, State* const* states, BatchState* scratch,
+    float* logits, std::string* error) const {
+    DeviceModelState* device = device_state(lead, error);
+    if (device == nullptr) return false;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (!materialize_cached(*lead)) return false;
+#endif
+    if (!prepare_state(lead, device->length + seq)) {
+        return detail::fail(error, "paged KV pool exhausted");
+    }
+    DeviceModelState* devices[instinct::kernel::cuda::kBatchKernelMax];
+    if (!prepare_batch(states, batch, devices, error)) return false;
+    const DeviceBatchLead chunk{lead_tokens, seq, device, lead_logits};
+    if (!model_.forward_mixed(chunk, tokens, batch, devices, scratch, logits, error)) {
+        return false;
+    }
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    return backup_full_blocks(lead, error);
+#else
+    return true;
+#endif
 }
 
 inline bool PagedDeviceModel::mtp_decode(std::int32_t token, State* state,

@@ -108,6 +108,20 @@ public:
                                 end_of_prompt ? logits_.data() : nullptr, error)) {
                 return fail_model(error, "prefill failed");
             }
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        return commit_prefill(tokens, seq, end_of_prompt, error);
+    }
+
+    // Where the model writes the logits of the chunk that ends the prompt.
+    float* prompt_logits() { return logits_.data(); }
+
+    // Records a chunk the model has been fed, by prefill() or by a caller that
+    // carried it through a forward of its own.
+    bool commit_prefill(const std::int32_t* tokens, int seq, bool end_of_prompt,
+                        std::string* error = nullptr) {
+        try {
             // Prompt tokens occupy the repetition-penalty window just like
             // generated ones; llama.cpp's server does the same.
             sampler_.accept_prompt(tokens, seq);
@@ -229,6 +243,14 @@ public:
     // the device buffers are freed stream-ordered after those copies.
     template <typename Image>
     bool offload(Image* image, std::string* error = nullptr, bool async = false) {
+        if (!snapshot(image, error, async)) return false;
+        release_state();
+        return true;
+    }
+
+    // The image offload() would produce, leaving the device state in place.
+    template <typename Image>
+    bool snapshot(Image* image, std::string* error = nullptr, bool async = false) {
         if (!prompt_complete_ || !tokens_.empty() || pending_decode_ || finished_) {
             return reject(error, "only a prefilled, ungenerated session can be offloaded");
         }
@@ -236,13 +258,15 @@ public:
             const bool copied = async ? model_.offload_state_async(state_, image)
                                       : model_.offload_state(state_, image);
             if (!copied) return reject(error, "offload_state failed");
-            state_ = model_.new_state();
         } catch (const std::exception& exception) {
             if (error != nullptr) *error = exception.what();
             return false;
         }
         return true;
     }
+
+    // Drops the device state of a session whose image the caller holds.
+    void release_state() { state_ = model_.new_state(); }
 
     bool cache_source() {
         return cache_source_if(model_, &state_, 0);
@@ -394,6 +418,8 @@ public:
     // nullptr unless a sampled token is waiting for its decode, so the
     // sample/state/decode window is the only way to reach it.
     State* state() { return pending_decode_ ? &state_ : nullptr; }
+    // The same for a driver that carries this session's next prompt chunk.
+    State* prefill_state() { return prompt_complete_ || finished_ ? nullptr : &state_; }
 
     bool finished() const { return finished_; }
     bool failed() const { return failed_; }

@@ -36,9 +36,13 @@
 | [27-kv-cache-feature-inventory.md](27-kv-cache-feature-inventory.md) | KV cache feature 盘点与 ready 判据：各 todo feature 的现状、无损与否，以及 regression 与 default 选型的判据 | analysis |
 | [28-capped-device-memory.md](28-capped-device-memory.md) | 显存上限下运行：paged pool 的保留量、pool 驱动的淘汰、不忠实的近似复用开关 | analysis |
 | [29-serving-build-defaults.md](29-serving-build-defaults.md) | serving 构建默认值：f16 KV 池、FA3、CroqTile、KV admission，按实测切默认 | decided |
+| [30-predictive-residency.md](30-predictive-residency.md) | 按淘汰顺序提前备份即将降级的 KV；提升预测的实测上限 | analysis |
+| [31-mixed-prefill-decode.md](31-mixed-prefill-decode.md) | prompt chunk 与 decode 合成一次 forward；persistent kernel 暂不做 | analysis |
 
 ## Open questions
 
+- 如何预测下一次提升、调整备份窗口，并限制提前腾空间的重算与 tail 风险（见 30）？
+- 多路 prefill、attention/GDN 投影合批和动态 chunk 是否能超过默认 128（见 31）？
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA kernel 模块的 q8 workspace ownership/生命周期，以及随 CUDA graph capture 的迁移（见 08）？
 - CUDA attention 的 prefill K/V 复用、decode 侧 GQA 剩余 K/V 重复的继续摊薄

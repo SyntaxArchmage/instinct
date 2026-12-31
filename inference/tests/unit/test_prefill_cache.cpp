@@ -561,6 +561,39 @@ void check_exact_allocation_metadata() {
     CHECK(prefilled(nonpaged, a).allocation_blocks().empty());
 }
 
+void check_precleaned_entries_demote_without_a_copy() {
+    FakeModel model;
+    Cache cache(16, 8);
+    cache.set_host_budget(100);
+    cache.set_preclean_tokens(8);
+    const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8);
+    store(&cache, model, p1);
+    store(&cache, model, p2);
+    CHECK(cache.preclean_one());   // p1 is next to be demoted
+    CHECK(!cache.preclean_one());  // p2 is outside the window
+    CHECK(model.offloads == 1 && cache.demotions() == 0 && cache.entries() == 2);
+    store(&cache, model, p3);
+    CHECK(model.offloads == 1 && cache.demotions() == 1 && cache.preclean_hits() == 1);
+    CHECK(state_of(model, cache.find(p1.data(), 8, true)) == p1);
+    CHECK(model.offloads == 2 && cache.preclean_hits() == 1);  // p2 was not copied ahead
+}
+
+void check_a_prefetched_entry_keeps_its_host_copy() {
+    FakeModel model;
+    Cache cache(10, 3);
+    cache.set_host_budget(100);
+    cache.set_preclean_tokens(10);
+    const auto older = seq(100, 3), large = seq(300, 10);
+    store(&cache, model, older);
+    store(&cache, model, large);  // parks `older`
+    store(&cache, model, seq(400, 4));  // parks `large`
+    CHECK(cache.prefetch_one() && model.reloads == 1);  // `older` fits again
+    const int offloads = model.offloads;
+    store(&cache, model, seq(500, 6));  // demotes `older` again, from its copy
+    CHECK(cache.preclean_hits() == 1);
+    CHECK(model.offloads == offloads);  // that freed enough: nothing was copied
+}
+
 }  // namespace
 
 int main() {
@@ -571,6 +604,8 @@ int main() {
     check_demote_then_promote_keeps_state(true);
     check_idle_prefetch_uses_spare_capacity();
     check_idle_prefetch_limits_and_failure();
+    check_precleaned_entries_demote_without_a_copy();
+    check_a_prefetched_entry_keeps_its_host_copy();
     check_failed_offload_does_not_empty_the_host_tier();
     check_host_budget_drops_the_oldest_parked_entry();
     check_over_budget_test_replaces_the_token_count();

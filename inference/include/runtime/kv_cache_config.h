@@ -34,6 +34,13 @@ struct KvCacheConfig {
     // Needs kv_tier host_offload to do anything.
     bool async_offload = false;
     bool idle_prefetch = false;
+    // While idle, copy to the host tier the cached prompts next in line for
+    // demotion, up to this many tokens, so that demoting them copies nothing.
+    // 0 is off. No effect without kv_tier host_offload.
+    std::uint32_t preclean_tokens = 32768;
+    // Run a prompt chunk in the same forward as the decodes it is scheduled
+    // with. Paged backend with prefill_chunk set.
+    bool mixed_prefill = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
     bool cache_generated_tokens = false;

@@ -62,6 +62,51 @@ public:
     std::uint64_t demote_ns() const { return demote_ns_; }
     std::uint64_t promote_ns() const { return promote_ns_; }
 
+    // Predictive residency, demotion side. Eviction order is known ahead, so the
+    // entries next in line are copied to the host while they stay resident, and
+    // demoting one of them then only drops its device state.
+    void set_preclean_tokens(std::size_t tokens) { preclean_tokens_ = tokens; }
+    std::size_t precleans() const { return precleans_; }
+    std::size_t preclean_hits() const { return preclean_hits_; }
+    std::uint64_t preclean_ns() const { return preclean_ns_; }
+
+    // Copies the first entry without a clean copy within the next
+    // `preclean_tokens_` of eviction order (pinned entries, evicted only as a
+    // last resort, are skipped). False when there is nothing to do. Room is made
+    // as that entry's demotion would make it, only earlier: clean copies further
+    // from eviction go first, then the oldest parked entries.
+    bool preclean_one() {
+        // A copy that did not fit will not fit until the cache changes.
+        if (host_budget_ == 0 || preclean_full_at_ == generation_) return false;
+        std::size_t window = 0;
+        for (auto it = entries_.begin(); it != entries_.end() && window < preclean_tokens_; ++it) {
+            if (it->image || pinned(*it)) continue;
+            const std::size_t length = it->prompt.size();
+            window += length;
+            if (it->clean) continue;
+            // A token budget is known before copying; `host_over_` counts bytes
+            // that exist, so it can only be asked afterwards.
+            while (!host_over_ && host_full(length)) {
+                if (!make_host_room(&*it)) return false;
+            }
+            typename ModelT::HostImage image;
+            const auto start = std::chrono::steady_clock::now();
+            std::string error;
+            if (!it->session.snapshot(&image, &error)) return false;
+            preclean_ns_ += since(start);
+            while (host_over_ && host_over_()) {
+                if (!make_host_room(&*it)) {
+                    preclean_full_at_ = generation_;
+                    return false;
+                }
+            }
+            keep_clean(*it, std::move(image));
+            ++precleans_;
+            return true;
+        }
+        return false;
+    }
+
     bool has_prefetch_room() const { return host_entries() != 0 && fits(1); }
 
     bool prefetch_one() {
@@ -69,7 +114,8 @@ public:
         for (auto candidate = entries_.rbegin(); candidate != entries_.rend(); ++candidate) {
             if (!candidate->image || !fits(candidate->prompt.size())) continue;
             Entry& entry = *candidate;
-            if (!reload(entry)) return false;
+            // A wrong guess must cost nothing: the host copy stays.
+            if (!reload(entry, preclean_tokens_ != 0)) return false;
             entry.prefetched = true;
             ++prefetches_;
             return true;
@@ -222,7 +268,7 @@ public:
             const std::size_t length = entry.prompt.size();
             if (!entry.image) {
                 typename ModelT::HostImage image;
-                if (!entry.session.offload(&image, error)) return false;
+                if (!take_image(entry, &image, error, false)) return false;
                 entry.image = std::move(image);
                 entry.prefetched = false;
                 tokens_ -= length;
@@ -357,6 +403,7 @@ public:
         if (!session.cache_source()) return nullptr;
 #ifdef INSTINCT_KV_RESIDENCY
         while (host_over_ && host_over_()) {
+            if (drop_clean()) continue;
             auto victim = first_parked(nullptr);
             if (victim == entries_.end()) victim = first_resident();
             if (victim == entries_.end()) return nullptr;
@@ -384,6 +431,7 @@ public:
         index_[id] = std::prev(entries_.end());
         tokens_ += static_cast<std::size_t>(prompt_len);
         ++resident_;
+        ++generation_;
         return &entries_.back().session;
     }
 
@@ -412,6 +460,9 @@ private:
         // Zero (the epoch) means not pinned.
         std::chrono::steady_clock::time_point pinned_until{};
         bool prefetched = false;
+        // Host copy of a resident entry's state. Cached states never change, so
+        // it stays valid for as long as the entry does.
+        std::optional<typename ModelT::HostImage> clean{};
     };
     using Iter = typename std::list<Entry>::iterator;
 
@@ -447,8 +498,55 @@ private:
         });
     }
 
+    bool host_full(std::size_t extra) {
+        return host_over_ ? host_over_() : host_tokens_ + clean_tokens_ + extra > host_budget_;
+    }
+    void keep_clean(Entry& entry, typename ModelT::HostImage&& image) {
+        entry.clean = std::move(image);
+        clean_tokens_ += entry.prompt.size();
+    }
+    void forget_clean(Entry& entry) {
+        if (!entry.clean) return;
+        entry.clean.reset();
+        clean_tokens_ -= entry.prompt.size();
+    }
+    // Gives up the clean copy furthest from eviction, looking no nearer to it
+    // than `until`. False when there is none.
+    bool drop_clean(const Entry* until = nullptr) {
+        for (auto it = entries_.rbegin(); it != entries_.rend() && &*it != until; ++it) {
+            if (!it->clean) continue;
+            forget_clean(*it);
+            return true;
+        }
+        return false;
+    }
+
+    // Moves a resident entry's state off the device, into its clean copy when
+    // there is one.
+    bool take_image(Entry& entry, typename ModelT::HostImage* image, std::string* error,
+                    bool async) {
+        if (!entry.clean) return entry.session.offload(image, error, async);
+        *image = std::move(*entry.clean);
+        forget_clean(entry);
+        entry.session.release_state();
+        ++preclean_hits_;
+        return true;
+    }
+
+    // Frees some host memory on behalf of `keep`. False when there is none left.
+    bool make_host_room(const Entry* keep) {
+        if (drop_clean(keep)) return true;
+        const Iter parked = first_parked(keep);
+        if (parked == entries_.end()) return false;
+        drop(parked);
+        ++evictions_;
+        return true;
+    }
+
     // Removes an entry from the list, the trie, and the counters.
     void drop(Iter it) {
+        ++generation_;
+        forget_clean(*it);
         const std::size_t length = it->prompt.size();
         trie_.erase(it->prompt.data(), length, it->id);
         index_.erase(it->id);
@@ -476,10 +574,13 @@ private:
         typename ModelT::HostImage image;
         const auto start = std::chrono::steady_clock::now();
         std::string error;
-        if (!it->session.offload(&image, &error, async_offload_)) return false;
+        if (!take_image(*it, &image, &error, async_offload_)) return false;
         demote_ns_ += since(start);
+        ++generation_;
         // With `host_over_`, the new image is already counted.
-        while (host_over_ ? host_over_() : host_tokens_ + length > host_budget_) {
+        while (host_full(length)) {
+            // Clean copies only save time: they go before any parked entry.
+            if (drop_clean()) continue;
             const Iter parked = first_parked(keep);
             if (parked == entries_.end()) return false;
             drop(parked);
@@ -529,7 +630,7 @@ private:
         return true;
     }
 
-    bool reload(Entry& entry) {
+    bool reload(Entry& entry, bool keep_copy = false) {
         const auto start = std::chrono::steady_clock::now();
         // Reloading can run out of device blocks and park another entry, whose
         // eviction from the host tier must not take this one.
@@ -538,8 +639,10 @@ private:
         reloading_ = nullptr;
         if (!reloaded) return false;
         promote_ns_ += since(start);
-        entry.image.reset();
         const std::size_t length = entry.prompt.size();
+        if (keep_copy) keep_clean(entry, std::move(*entry.image));
+        entry.image.reset();
+        ++generation_;
         host_tokens_ -= length;
         tokens_ += length;
         ++resident_;
@@ -560,6 +663,14 @@ private:
     std::size_t resident_ = 0;
     std::size_t tokens_ = 0;
     std::size_t host_tokens_ = 0;
+    std::size_t preclean_tokens_ = 0;
+    std::size_t clean_tokens_ = 0;
+    std::size_t precleans_ = 0;
+    std::size_t preclean_hits_ = 0;
+    std::uint64_t preclean_ns_ = 0;
+    // Counts changes to which entries are cached and where.
+    std::uint64_t generation_ = 1;
+    std::uint64_t preclean_full_at_ = 0;
     std::function<bool()> host_over_;
     const Entry* reloading_ = nullptr;
     std::size_t evictions_ = 0;

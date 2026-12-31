@@ -153,6 +153,11 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             ok = ok && read_bool(item, "async_offload", &config.async_offload, &message);
         } else if (name == "idle_prefetch") {
             ok = ok && read_bool(item, "idle_prefetch", &config.idle_prefetch, &message);
+        } else if (name == "mixed_prefill") {
+            ok = ok && read_bool(item, "mixed_prefill", &config.mixed_prefill, &message);
+        } else if (name == "preclean_tokens") {
+            ok = ok && read_uint32(item, "preclean_tokens", 0, 1u << 30,
+                                   &config.preclean_tokens, &message);
         } else if (name == "pending_dedup") {
             ok = ok && read_bool(item, "pending_dedup", &config.pending_dedup, &message);
         } else if (name == "semantic_pin") {
@@ -197,6 +202,8 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
         << "  \"async_offload\": " << (config.async_offload ? "true" : "false") << ",\n"
         << "  \"idle_prefetch\": " << (config.idle_prefetch ? "true" : "false") << ",\n"
+        << "  \"preclean_tokens\": " << config.preclean_tokens << ",\n"
+        << "  \"mixed_prefill\": " << (config.mixed_prefill ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
         << "  \"persist_path\": \"" << json_escape(config.persist_path) << "\",\n"
