@@ -889,18 +889,23 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
 constexpr int kMmaRows = 32;
 constexpr int kMmaTokens = 32;
 constexpr int kMmaWarps = 2;
-constexpr int kMmaRowsPerBlock = kMmaRows * kMmaWarps;
+// Both warps of a block own the same 32 output rows and split the token
+// axis (warp w owns tokens blockIdx.x * kMmaBlockTokens + w * kMmaTokens +
+// [0, kMmaTokens)), so one shared 32-row weight chunk serves 64 tokens
+// instead of 32 and the weight cp.async stream is halved per token.
+constexpr int kMmaRowsPerBlock = kMmaRows;
+constexpr int kMmaBlockTokens = kMmaTokens * kMmaWarps;
 constexpr int kBlocksPerSmMma = 6;
-constexpr int kMaxMmaSeq = kMaxGridY * kMmaTokens;
-// K-chunk staging granularity: 8 Q4_0 units (256 values) of a warp's 32
-// weight rows, 144 bytes per row (8 blocks x 18 bytes), copied by the warp
-// with coalesced 16-byte loads into a per-warp shared tile and read back from
-// shared for the mma loop. The weight scale stays folded into the f32
-// accumulator in registers; the staging only changes where the qs bytes come
-// from within a unit.
-constexpr int kMmaChunkUnits = 8;
+constexpr int kMaxMmaSeq = kMaxGridY * kMmaBlockTokens;
+// K-chunk staging granularity: 16 Q4_0 units (512 values) of the block's 32
+// weight rows, 288 bytes per row (16 blocks x 18 bytes), copied by both warps
+// with coalesced 16-byte loads into one block-level shared tile (9216 B) and
+// read back from shared for the mma loop. The weight scale stays folded into
+// the f32 accumulator in registers; the staging only changes where the qs
+// bytes come from within a unit.
+constexpr int kMmaChunkUnits = 16;
 constexpr int kMmaChunkRowBytes = kMmaChunkUnits * Q4_0Block::kBytes;
-constexpr int kMmaChunkSegments = kMmaChunkRowBytes / 16;  // 9
+constexpr int kMmaChunkSegments = kMmaChunkRowBytes / 16;
 static_assert(kMmaChunkRowBytes % 16 == 0,
               "a staged row span must be whole 16-byte segments");
 
@@ -963,15 +968,16 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int g = lane >> 2;
     const int t = lane & 3;
-    // blockIdx.x is the token tile and blockIdx.y the row block, so the token
-    // tiles of one row block are co-scheduled for L2 weight reuse.
-    const int block_row =
-        static_cast<int>(blockIdx.y) * kMmaRowsPerBlock + warp * kMmaRows;
+    // blockIdx.x is the token tile (kMmaBlockTokens wide) and blockIdx.y the
+    // 32-row block, so the token tiles of one row block are co-scheduled for
+    // L2 weight reuse. Both warps own the same rows and split the tokens.
+    const int block_row = static_cast<int>(blockIdx.y) * kMmaRowsPerBlock;
     if (block_row >= out_dim) {
         chain_trigger();
         return;
     }
-    const int token_base = static_cast<int>(blockIdx.x) * kMmaTokens;
+    const int token_base =
+        static_cast<int>(blockIdx.x) * kMmaBlockTokens + warp * kMmaTokens;
     const int units = in_dim / Q4_0Block::kSize;
     const std::size_t row_bytes =
         static_cast<std::size_t>(units) * Q4_0Block::kBytes;
@@ -1079,14 +1085,13 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0 &&
         (reinterpret_cast<std::uintptr_t>(xscale) & 15u) == 0;
     if (staged) {
-        // Per-warp tile of this chunk's 32 rows, 144 bytes each (the 18-byte
-        // block layout keeps the lane's qs span and its f16 scale in one
-        // contiguous block; rows are 4-byte aligned and the 36-word row stride
-        // makes the 32 lanes' shared reads bank-conflict-free: row g's bank is
-        // 4g + const, distinct across g and t).
-        __shared__ alignas(16) std::uint8_t tile[kMmaWarps][kMmaRows]
-                                                  [kMmaChunkRowBytes];
-        std::uint8_t* warp_tile = tile[warp][0];
+        // Block-level tile of this chunk's 32 rows, 288 bytes each (16 units:
+        // 9216 B/block, still under the 6-block register-bound occupancy and
+        // the same footprint as the per-warp 8-unit tile it replaces). Both
+        // warps read the same 32-row chunk, so one chunk (and one barrier)
+        // serves 64 tokens and the weight cp.async stream halves per token.
+        __shared__ alignas(16) std::uint8_t tile[kMmaRows][kMmaChunkRowBytes];
+        std::uint8_t* block_tile = tile[0];
         // Unit 0's B fragments are loaded before the chunk loop; each unit
         // issues the next unit's B loads before its mma chain (clamped to the
         // last valid unit so the prefetch never reads past the q8 row).
@@ -1095,53 +1100,59 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         load_b(0, cur_b);
         for (int base_unit = 0; base_unit < units;
              base_unit += kMmaChunkUnits) {
-            // Wait for the previous chunk's reads before refilling the tile,
-            // then copy 32 rows x 9 16-byte segments with cp.async: the payload
-            // goes global -> shared without registers, so no STS.128 stalls on
-            // a loaded register, and consecutive lanes cover consecutive
-            // segments of a row (each row's 144-byte span is read coalesced).
-            // Both sides are 16-byte aligned (row stride and chunk offset are
-            // multiples of 144, warp_tile is alignas(16), segment stride 16).
-            __syncwarp();
+            // Both warps read the shared chunk, so the turn-over uses a block
+            // barrier: it orders the refill after every lane's reads and
+            // publishes the cp.async copy to both warps. The copy covers 32
+            // rows x 18 16-byte segments spread over all 64 threads
+            // (consecutive threads cover consecutive segments of a row, so each
+            // row's 288-byte span is read coalesced). Both sides are 16-byte
+            // aligned (row stride and chunk offset are multiples of 288, tile
+            // is alignas(16), segment stride 16).
+            __syncthreads();
             const int chunk_offset = base_unit * Q4_0Block::kBytes;
-            for (int idx = lane; idx < kMmaRows * kMmaChunkSegments;
-                 idx += 32) {
+#pragma unroll
+            for (int idx = static_cast<int>(threadIdx.x);
+                 idx < kMmaRows * kMmaChunkSegments;
+                 idx += kMmaWarps * 32) {
                 const int tile_row = idx / kMmaChunkSegments;
                 const int seg = idx - tile_row * kMmaChunkSegments;
                 const int grow = min(block_row + tile_row, out_dim - 1);
                 __pipeline_memcpy_async(
-                    warp_tile + tile_row * kMmaChunkRowBytes + seg * 16,
+                    block_tile + tile_row * kMmaChunkRowBytes + seg * 16,
                     weight + static_cast<std::size_t>(grow) * row_bytes +
                         chunk_offset + seg * 16,
                     16);
             }
             __pipeline_commit();
             __pipeline_wait_prior(0);
-            __syncwarp();
-            // Cooperative activation-scale load for this 8-unit chunk: the
-            // eight scales of a (token, chunk) are eight consecutive floats
-            // (32 bytes, one sector) at the token's row stride, so lane r
-            // loads token token_base + r's span as two float4s. Without this,
-            // every lane re-read the same token's sector once per unit (8x
-            // sector amplification). Each lane then fetches its own
+            __syncthreads();
+            // Cooperative activation-scale load for this chunk: the
+            // kMmaChunkUnits scales of a (token, chunk) are consecutive floats
+            // at the token's row stride, so lane r loads token token_base + r's
+            // span as float4s. Without this, every lane re-read the same
+            // token's sector once per unit. Each lane then fetches its own
             // (half, 2t) and (half, 2t + 1) scales from the owning lane with
             // __shfl_sync, so the scale multiply stays the in-register FFMA.
             const int own_tok = min(token_base + lane, seq - 1);
             const float* span_ptr =
                 xscale + static_cast<std::size_t>(own_tok) * units + base_unit;
-            const float4 span_lo = *reinterpret_cast<const float4*>(span_ptr);
-            const float4 span_hi =
-                *reinterpret_cast<const float4*>(span_ptr + 4);
-            const float span[8] = {span_lo.x, span_lo.y, span_lo.z,
-                                   span_lo.w, span_hi.x, span_hi.y,
-                                   span_hi.z, span_hi.w};
+            float span[kMmaChunkUnits];
+#pragma unroll
+            for (int v = 0; v < kMmaChunkUnits / 4; ++v) {
+                const float4 vec =
+                    *reinterpret_cast<const float4*>(span_ptr + 4 * v);
+                span[4 * v + 0] = vec.x;
+                span[4 * v + 1] = vec.y;
+                span[4 * v + 2] = vec.z;
+                span[4 * v + 3] = vec.w;
+            }
 #pragma unroll
             for (int ci = 0; ci < kMmaChunkUnits; ++ci) {
                 const int unit = base_unit + ci;
                 const std::uint8_t* sp[4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    sp[r] = warp_tile + row_off[r] * kMmaChunkRowBytes +
+                    sp[r] = block_tile + row_off[r] * kMmaChunkRowBytes +
                             ci * Q4_0Block::kBytes;
                 }
                 int a0[2];
@@ -1151,7 +1162,7 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
                 float dw0[2];
                 float dw1[2];
                 // Chunk units alternate the 4-byte alignment of the qs span
-                // (18 = 2 mod 4); an 8-unit chunk starts on the unaligned
+                // (18 = 2 mod 4); an even chunk starts on the unaligned
                 // parity, so odd units use the single word load.
                 const bool aligned = (ci & 1) != 0;
                 mma_load_a(sp[0], sp[1], t, aligned, a0[0], a1[0], a2[0],
@@ -4069,8 +4080,9 @@ bool mma_sync_device() {
 // The MmaSyncQ4Sm86 arm: Q4_0 weights only, 32-aligned in_dim, seq up to one
 // launch chunk. The activation is quantized into the q8 workspace (or reused
 // through a live prepared handle validated by prepared_is_live) and the
-// 32-row x 16-token warp tile runs linear_q4_mma_sync_kernel. Returns
-// Unsupported for anything else so the dispatcher keeps the Default dp4a path.
+// 32-row x 64-token block tile (two warps splitting the tokens) runs
+// linear_q4_mma_sync_kernel. Returns Unsupported for anything else so the
+// dispatcher keeps the Default dp4a path.
 Status mma_sync_q4_arm(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim,
                        EpilogueArgs epilogue, float* y,
@@ -4090,7 +4102,7 @@ Status mma_sync_q4_arm(const void* weight, std::int32_t w_type, const float* x,
         secondary ? q8_secondary_workspace.scales : q8_workspace.scales;
     const int row_blocks =
         (out_dim + kMmaRowsPerBlock - 1) / kMmaRowsPerBlock;
-    const int token_tiles = (seq + kMmaTokens - 1) / kMmaTokens;
+    const int token_tiles = (seq + kMmaBlockTokens - 1) / kMmaBlockTokens;
     const dim3 grid(static_cast<unsigned>(token_tiles),
                     static_cast<unsigned>(row_blocks));
     launch_chain(true, dim3(kMmaWarps * 32),

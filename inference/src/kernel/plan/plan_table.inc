@@ -77,13 +77,14 @@ PLAN_ROW(Op::Linear, kTypeQ4_1, 16, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
 
 // Qwen3.5-9B Q4_0 prefill rows on the sm_86 mma.sync.m16n8k32 arm (32-row x
-// 32-token warp tile, per-32-block scales folded in registers, 8-unit K-chunk
-// weight tile staged in per-warp shared memory with cp.async, one-unit-ahead
-// activation prefetch). Exact seq 128 (the deployed prefill chunk) only: the
-// arm measured faster there at every listed shape while losing at seq 16 and
-// on the narrow 1024-row wk/wv pair, which stays Default. Measured with the
-// same 100-rep harness as test_kernel_plan on the RTX 3070: gate 3.13x,
-// up 2.77x, down 2.66x, wq/wqkv 3.06x, wo 2.47x, z 2.69x.
+// 32-token warp tile, per-32-block scales folded in registers, block-level
+// 16-unit K-chunk weight tile shared by both warps across 64 tokens with
+// cp.async, one-unit-ahead activation prefetch). Exact seq 128 (the deployed
+// prefill chunk) only: the arm measured faster there at every listed shape
+// while losing at seq 16 and on the narrow 1024-row wk/wv pair, which stays
+// Default. Measured with the same 100-rep harness as test_kernel_plan on the
+// RTX 3070: gate 3.36x, up 2.90x, down 2.90x, wq/wqkv 3.27x, wo 2.64x,
+// z 2.90x.
 // 12288x4096 MLP gate (32 layers).
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 12288, 4096, kEpilogueNone,
          Arm::MmaSyncQ4Sm86)
