@@ -54,7 +54,7 @@ KV = dict(backend='paged_radix', pending_dedup=True, cache_generated_tokens=True
           kv_tier='host_offload', prefill_chunk=128, preclean_tokens=32768,
           idle_prefetch=False, mixed_prefill=False)
 PLAIN = dict(INSTINCT_NO_PDL='1', INSTINCT_PREPIN_HOST_CACHE='1', TRTLLM_ENABLE_PDL='0',
-             SGLANG_DEEPGEMM_PDL='0', VLLM_LORA_DISABLE_PDL='1')
+             SGLANG_DEEPGEMM_PDL='0', VLLM_LORA_DISABLE_PDL='1', GGML_CUDA_PDL='0')
 
 
 def positive_seconds(value):
@@ -91,6 +91,13 @@ def cells(args, workload, tier):
             for lanes in args.lanes for engine in args.engines]
 
 
+def profile_job(args, tier, profile, engine, lanes, scale, shape, **overrides):
+    """One Owner cell that differs from the end-to-end load, told apart by `profile`."""
+    args.lanes, args.engines = [lanes], [engine]
+    base, = cells(args, 'owner', tier)
+    return {**base, 'profile': profile, 'host_cache': 'on', 'scale': scale, 'expected_shape': shape, **overrides}
+
+
 def label(job):
     name = '{workload}-{tier}g-{engine}-l{lanes}-c{server_cap}'.format(**job)
     if 'profile' in job:
@@ -112,6 +119,7 @@ def manifest(jobs):
         paths.append(HERE / 'serving_fast.py')
     engines = sorted({job['engine'] for job in jobs})
     paths.extend(SERVERS[name] for name in engines)
+    paths.extend(sorted({Path(job['binary']) for job in jobs if job.get('binary')}))
     if 'instinct' in engines:
         cache = BUILD / 'CMakeCache.txt'
         flags = dict(re.findall(r'^INSTINCT_(\w+):BOOL=(\w+)', cache.read_text(), re.M))
@@ -159,7 +167,16 @@ def worker():
     limit, reserve, entries = TIERS[job['tier']]
     original = replay.server_command
     replay.server_command = lambda args: framework_command(original(args), engine, cap, limit, settings['total_mib'])
-    replay.INSTINCT_CONFIGS['paged-host'] = KV.copy()
+    # Per-job overrides for the ablations: KV config keys, and an idle gap before each request.
+    replay.INSTINCT_CONFIGS['paged-host'] = {**KV, **job.get('kv', {})}
+    if job.get('gap_s'):
+        send = replay.stream
+
+        def delayed(*args):
+            time.sleep(job['gap_s'])   # before the request is timed
+            return send(*args)
+
+        replay.stream = delayed
     if job.get('host_cache') == 'off':
         replay.INSTINCT_CONFIGS['paged'] = {key: value for key, value in KV.items()
                                            if key not in ('kv_tier', 'preclean_tokens')}
@@ -181,7 +198,7 @@ def worker():
     source = {'owner': '--records', 'agentx': '--agentx', 'freeinference': '--fixture'}[workload]
     sys.argv = [str(SCRIPTS / 'replay.py'), '--code', str(ROOT), '--engine', engine,
                 '--model', str(GGUF if engine in ('instinct', 'llama') else INT4),
-                '--llama-server' if engine == 'llama' else '--server', str(SERVERS[engine]),
+                '--llama-server' if engine == 'llama' else '--server', str(job.get('binary') or SERVERS[engine]),
                 '--workload', 'fixture' if workload == 'freeinference' else workload, source, str(TRACES[workload]),
                 '--sessions', str(job['sessions']), '--requests', str(job['turns']), '--lanes', str(job['lanes']),
                 '--window', str(job['window']), '--seed', '1', '--scale', str(job.get('scale', 4)), '--share', '--interleave',
@@ -256,7 +273,7 @@ def peaks(samples, prefix):
     return result
 
 
-def engine_metrics(engine, log, cap, host_cache='on'):
+def engine_metrics(engine, log, cap, host_cache='on', admission=True):
     def number(pattern):
         match = re.search(pattern, log)
         if not match:
@@ -266,8 +283,10 @@ def engine_metrics(engine, log, cap, host_cache='on'):
     if engine == 'instinct':
         if ('paged host pool: pre-pinned 32768 MiB' in log) != (host_cache == 'on'):
             raise ValueError('Unexpected host pool configuration')
+        copies = re.search(r'host tier: demotions=\d+ \(([\d.]+) ms\) promotions=\d+ \(([\d.]+) ms\)', log)
         return dict(effective_cap=cap, gpu_pool_tokens=number(r'paged KV pool: \d+ blocks, (\d+) tokens'),
-                    capacity_waits=number(r'KV admission: pool_blocks=\d+ capacity_waits=(\d+)'))
+                    capacity_waits=number(r'KV admission: pool_blocks=\d+ capacity_waits=(\d+)') if admission else None,
+                    copy_wait_s=(float(copies[1]) + float(copies[2])) / 1000 if copies else None)
     if engine == 'llama':
         slots = number(r'initializing, n_slots = (\d+)')
         if slots != cap or "kv_unified = 'true'" not in log:
@@ -320,7 +339,8 @@ def measure(folder, job):
     log = (folder / 'replay.server.log').read_text(errors='replace')
     return {**job, **raw['summary'], **metrics, 'shape_sha256': digest, 'limit_mib': raw['cap_mib'],
             **peaks(serving, ''), **peaks(samples, 'lifetime_'),
-            **engine_metrics(job['engine'], log, job['server_cap'], job.get('host_cache', 'on'))}
+            **engine_metrics(job['engine'], log, job['server_cap'], job.get('host_cache', 'on'),
+                             admission=job.get('admission', True))}
 
 
 def exit_reason(folder, code):
@@ -419,7 +439,7 @@ FIELDS = (
     'lifetime_peak_gpu_mib lifetime_peak_host_pss_mib lifetime_peak_host_rss_mib '
     'lifetime_peak_combined_mib lifetime_samples wall_s_with_startup gpu_pool_tokens '
     'capacity_waits pinned_pool_bytes sampled_running_max config gpu exit_code job shape_sha256 '
-    'profile scale host_cache working_set_tokens expected_shape'
+    'profile scale host_cache working_set_tokens expected_shape kv gap_s binary admission copy_wait_s'
 ).split()
 
 

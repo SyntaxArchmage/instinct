@@ -11,6 +11,9 @@
 | `serving_benchmark.py` | Qwen3.8-27B、Owner、24G | 3 engines × 5 lanes | 15 |
 | `serving_matrix.py` | `new-e2e` / Table 4，Qwen3.8-27B，24/48/80G | 3 tiers × 3 workloads × 4 engines × 5 lanes | 180 |
 | `serving_pressure.py` | `new-pressure`，仅 Pokemon、Owner | (6 fixed + 4 sized) × host on/off，独立运行 | 20 |
+| `serving_scaling.py` | `new-scaling` a/c/d，Owner，四引擎 | 显存 6 档、8K/16K context、8/32 tasks，另加 Pokemon 关 host 6 档 | 46 |
+| `serving_ablation.py` | `new-designs` a/b/d，仅 Pokemon、24G | host / residency / admission 开关 | 7 |
+| `serving_fanout.py` | `new-designs` c，8K 共享前缀 fan-out | 2/4/8 × 三个 arm | 1 个 JSON |
 
 Matrix 是**同模型跨场景**，不是同场景跨模型。`fast` 和 `full` 默认都只测 24/48/80G；`full` 指完整 replay，不是六档预算。
 Matrix 不会触发 `new-pressure`。后续新图也应单独建入口、独立保存数据，按 label 而不是易变的图号区分。
@@ -217,44 +220,3 @@ python3 -B benchmark/harness/serving_e2e.py "$run" --output "$out"
   不补画被截尾的请求。60 s 版本不是论文要求的 90 s 时间线加全程指标。
 - `new-e2e-c4.{png,pdf,csv}`：每组按同一 workload、tier 的 llama.cpp 归一化。CSV 保留完成点的原值；
   四方不全标 `Incomplete`，分母为零或指标缺失标 `N/A`。队列推进后重跑即可，不推算、不跨 concurrency 选优。
-
-## 论文图到采集脚本的核对表
-
-2026-12-31 10:27（UTC+8）只读核对 `../instinct-paper/` 的 `paper/main.tex`、`main.aux`、`eval_proposed.tex`、
-`eval_current_figs.tex` 及数据生成脚本。以下 `scripts/` 和 `data/` 均相对论文仓库。图号会变，以 label 为准。
-当前 `proposedtrue`：Fig. 14–21 是主评测，22–25 是追加的旧图。图表生成器不是采集器；
-`scripts/proposed_eval_figs.py` 中含投影规则，`data/figures/proposed_projection.csv` 的 479 行是**数值条目，不是 479 个 job**。
-此表仅做映射，不会自动更新论文数据或图。旧测量、推算值和示例数据均不能冒充新的实测值。
-
-**逐图入口核对**：此版 Fig. 14 和 17 有独立离线分析脚本，复用同一个 Matrix。Fig. 18、19、21 没有覆盖整张图的
-独立采集入口，只有分项实验和共享 `proposed_eval_figs.py` 中的函数。Fig. 20 的 `device_test.py` 是独立的单设备
-采集入口，跨设备汇总仍共用生成器。附加的 Fig. 22–25 都走共享 `eval_data.py`，没有一图一脚本。
-
-| Figure / label | 现有数据 → 生成链 | 需要的采集或复核 |
-|---|---|---|
-| 1 `growth` | `scripts/context_growth.py` → `context_growth.csv` | 从 Owner 原始记录重算，非 GPU replay |
-| 2–4 `kv`, `paging`, `radix` | `paper/main.tex` TikZ | 结构示意，无实测曲线 |
-| 5 `workload` | `freeinference_stats.py`、`single_vs_multi.py`、`freeinference_openings.py` → `fig1_life_agent.csv`、`fig1_life_multi.csv`、`fig1_open.csv` | 复核 FreeInference 与 Mooncake 统计；`token_lifetime.py` 的 chat 曲线不是当前 multi 曲线 |
-| 6–13 `pain`, `tree`, `def`, `story`, `pipe`, `compare`, `extent`, `fork` | `paper/main.tex` TikZ | 算法、示意尺寸和时间线，不用模拟 benchmark 值替换 |
-| 14 `new-e2e`、Table 4 | `serving_matrix.py` → `serving_e2e.py`；原图表 `proposed_f1.tex` | A/B/C × 24/48/80G × Pokemon、SGLang、vLLM、llama.cpp × 五档 concurrency，绘图只取 4 |
-| 15 `new-pressure` | `serving_pressure.py`；旧链 `eval_data.py:sweet_spot` → `eval_gain*.csv` → `proposed_f3.tex` | 只在单独请求时采集 host on/off，fixed/sized 分开 |
-| 16 `new-scaling` | `eval_data.py:scaling_figure` → `eval_scale_{memory,lanes,context,sessions}.csv` → `proposed_f4.tex` | 除 VRAM、lanes 外还有 48G 的 8/16/32K context 和 8/16/32 tasks；需单变量扫描，不用 16 lanes 代替 16 tasks |
-| 17 `conc` | `serving_matrix.py` → `serving_concurrency.py`；原图 `proposed_conc.tex` | 24G A，四路 client，严格版本需额外检查四方 effective cap 和 full replay |
-| 18 `new-designs` | `eval_steps.csv`、`fa3-24g/*.counters.txt`、`eval_scale_siblings.csv` → `proposed_f5.tex` | 分别补 none/whole/block、write-through/dual/preclean（旧 gap 0.5 s）、`fanout.py` 2/4/8 siblings、100K shared-prefix kernel 1/2/4/8；后者当前是估算 |
-| 19 `new-waterfall` | `data/matrix/share/24g`、`data/replay-cap/24g` → `proposed_eval_figs.py:waterfall` → `proposed_f6.tex` | 逐步加入 host blocks、kernels、F16 KV，另测 llama.cpp；不要用最终快路径代替各步 |
-| 20 `devices` | `device_bundle.py` / `device_test.py` → `data/device/` → `proposed_devices.tex` | portable build，H800 cap 12G/24G 和真实 4090/5090 分开；后两项旧图为推算 |
-| 21 `new-models` | `device_test.py`、`matrix.py:additional_jobs`、`fa3-24g/` → `proposed_f7.tex` | 固定场景跨模型需独立计划。旧图混用 Qwen3.8-27B 24G、Qwen3.5-9B 12G、Mistral 24B 24/48G，Llama 3.1 8B 12G 为推算；未发现覆盖全部模型的统一固定场景入口 |
-| 22 `e2e` | `eval_data.py:end_to_end_figure` → `eval_serving_*.csv`、`eval_metrics.tex` | 对应 `new-e2e` 旧版，需同协议的 llama.cpp 数据 |
-| 23 `scaling` | `eval_gain*.csv`、`eval_scale_*.csv` | 对应 `new-pressure` 和 `new-scaling`，另有 no-host 对照 |
-| 24 `shares` | `matrix.py` 的 `share` 和 replay-cap → `eval_data.py:share_cube` → `eval_shares.tex` | 3 个开关全部 8 种组合做 Shapley；不是 Fig. 19 的顺序差值 |
-| 25 `mech` | `engine_bench.sh` → `fanout.py`、`single_stream.py`；另读 `eval_steps.csv` | 复核 host 粒度、8K 共享前缀 fanout、单请求 prefill/decode。siblings 的 llama.cpp 列对应 `fanout-split-nohostcache.json`，off/on 对应 `fanout.json` 的 paged ± dedup |
-
-**已对齐显存预算，不等于已复现旧图的 load。** 新 Matrix 固定 16 sessions、scale 4，只扫场景和并发。
-旧 `data/figures/eval_settings.tex` 的 Owner `sized load` 如下；旧图中的 A/B/C 也有依赖投影的点，
-例如 C 曾按 Mistral 的 C/A 比例推算。换成新数据时必须选择一致口径，并单独补齐 baseline、控制组和跨模型/设备实测。
-
-| 旧 Owner 条件 | 24G | 32G | 40G | 48G | 64G | 80G |
-|---|---:|---:|---:|---:|---:|---:|
-| sessions | 16 | 16 | 12 | 16 | 20 | 24 |
-| lanes | 2 | 2 | 2 | 2 | 4 | 4 |
-| scale | 8 | 8 | 4 | 4 | 4 | 4 |
