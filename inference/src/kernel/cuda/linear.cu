@@ -13,6 +13,7 @@
 #include "kernel/croqtile/linear_arm.h"
 #endif
 
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1083,23 +1084,27 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         for (int base_unit = 0; base_unit < units;
              base_unit += kMmaChunkUnits) {
             // Wait for the previous chunk's reads before refilling the tile,
-            // then copy 32 rows x 9 16-byte segments: consecutive lanes cover
-            // consecutive segments of a row, so each row's 144-byte span is
-            // read coalesced.
+            // then copy 32 rows x 9 16-byte segments with cp.async: the payload
+            // goes global -> shared without registers, so no STS.128 stalls on
+            // a loaded register, and consecutive lanes cover consecutive
+            // segments of a row (each row's 144-byte span is read coalesced).
+            // Both sides are 16-byte aligned (row stride and chunk offset are
+            // multiples of 144, warp_tile is alignas(16), segment stride 16).
             __syncwarp();
             const int chunk_offset = base_unit * Q4_0Block::kBytes;
-#pragma unroll
-            for (int iter = 0; iter < kMmaChunkSegments; ++iter) {
-                const int idx = iter * 32 + lane;
+            for (int idx = lane; idx < kMmaRows * kMmaChunkSegments;
+                 idx += 32) {
                 const int tile_row = idx / kMmaChunkSegments;
                 const int seg = idx - tile_row * kMmaChunkSegments;
                 const int grow = min(block_row + tile_row, out_dim - 1);
-                const uint4 v = *reinterpret_cast<const uint4*>(
+                __pipeline_memcpy_async(
+                    warp_tile + tile_row * kMmaChunkRowBytes + seg * 16,
                     weight + static_cast<std::size_t>(grow) * row_bytes +
-                    chunk_offset + seg * 16);
-                *reinterpret_cast<uint4*>(
-                    warp_tile + tile_row * kMmaChunkRowBytes + seg * 16) = v;
+                        chunk_offset + seg * 16,
+                    16);
             }
+            __pipeline_commit();
+            __pipeline_wait_prior(0);
             __syncwarp();
 #pragma unroll
             for (int ci = 0; ci < kMmaChunkUnits; ++ci) {
