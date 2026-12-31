@@ -1,6 +1,6 @@
 # Serving benchmark：Qwen3.8-27B
 
-每张图使用独立入口，共用 `serving_replay.py`，只负责**采集**。单点和 Matrix 为每个引擎保留 `1 / 2 / 4 / 8 / 16` 五档结果，失败也占一行。
+采集入口共用 `serving_replay.py`，离线绘图单独运行。单点和 Matrix 为每个引擎保留 `1 / 2 / 4 / 8 / 16` 五档结果，失败也占一行。
 不按 `wall` 排名，不选 best batch，不做跨 batch 聚合。End-to-End 柱状图如何筛选由绘图阶段决定。
 `instinct` 是 Pokemon 的 engine ID。以下命令均从 `instinct/` 根目录执行。
 
@@ -9,11 +9,11 @@
 | 入口 | 固定项 | 扫描维度 | 默认行数 |
 |---|---|---|---:|
 | `serving_benchmark.py` | Qwen3.8-27B、Owner、24G | 3 engines × 5 lanes | 15 |
-| `serving_matrix.py` | Fig. 15 `new-e2e` / Table 4，Qwen3.8-27B，24/48/80G | 3 tiers × 3 workloads × 4 engines × 5 lanes | 180 |
-| `serving_pressure.py` | Fig. 16 `new-pressure`，仅 Pokemon、Owner | (6 fixed + 4 sized) × host on/off，独立运行 | 20 |
+| `serving_matrix.py` | `new-e2e` / Table 4，Qwen3.8-27B，24/48/80G | 3 tiers × 3 workloads × 4 engines × 5 lanes | 180 |
+| `serving_pressure.py` | `new-pressure`，仅 Pokemon、Owner | (6 fixed + 4 sized) × host on/off，独立运行 | 20 |
 
 Matrix 是**同模型跨场景**，不是同场景跨模型。`fast` 和 `full` 默认都只测 24/48/80G；`full` 指完整 replay，不是六档预算。
-Matrix 不会触发 Fig. 16。后续新图也应单独建入口、独立保存数据，按 label 而不是易变的图号区分。
+Matrix 不会触发 `new-pressure`。后续新图也应单独建入口、独立保存数据，按 label 而不是易变的图号区分。
 `server_matrix.py` 是现有的 server suite runner，按 `server-suite.v1.json` 跑场景，不是这里的 trajectory Matrix。
 同场景跨模型的历史来源见 `new-models`；上述入口都不会切换到其他模型。
 
@@ -42,6 +42,7 @@ python3 -B -m unittest discover -s benchmark/harness -p test_serving_replay.py
 
 ```bash
 python3 -B benchmark/harness/serving_matrix.py --fast --gpus 0 1 --tag fast-r1
+python3 -B benchmark/harness/serving_benchmark.py --gpus 0 --fast 60 --concurrency 4 --tag owner-24g-c4
 python3 -B benchmark/harness/serving_benchmark.py --fast --tag fast-owner-r1
 python3 -B benchmark/harness/serving_benchmark.py --tag owner-r1
 python3 -B benchmark/harness/serving_matrix.py --tag full-r1
@@ -60,7 +61,7 @@ python3 -B benchmark/harness/serving_matrix.py --tag full-r1
 - 以相同命令和 tag 续跑，`complete`、`failed` 都保留；中断目录归档后再排队。输入或配置改变须换 tag。
   想重测失败点，用新 tag 加 workload、tier、engine、lanes 过滤。全部处理后，只要存在失败，队列返回非零。
 
-### Fig. 16：独立的 host pressure 对照
+### 独立的 host pressure 对照
 
 `serving_pressure.py` 不属于 Table 4 队列。`--profile fixed` 用 16 sessions、scale 8、lanes 2 扫六档；
 `--profile sized` 按 40/48/64/80G 分别用 12/16/20/24 sessions，scale 4、lanes 2/2/4/4。
@@ -195,13 +196,39 @@ GPU memory 之和，排除限容进程；后者从 `/proc/<pid>/smaps_rollup` �
 无前缀为 serving 窗口；`lifetime_` 包含启动阶段。每次采样后等待 0.5 s（fast 为 1.5 s），实际间隔还含读取开销，
 时间和 `read_s` 见 `memory.jsonl`。这些是进程级采样峰值，可能漏掉瞬时峰值，不是 KV 有效载荷或存储节省的直接证明。
 
+## 从 Matrix 离线绘图：固定 concurrency 4
+
+两条命令分别对应 `fig:conc` 和 `fig:new-e2e`。只读 Matrix，使用已有 Matplotlib 和采集时的
+`metrics.py`、`verify_sglang_host_budget.py`；不启动 server，不占用 GPU，不调用论文生成器。
+要拷贝整组结果目录，不能只拷贝 `summary.csv`。单点默认不测 llama.cpp，不能直接替代四方 Matrix。
+
+```bash
+run=benchmark/results/serving-qwen38-27b-matrix/fast/20261231-table4-60s
+out=benchmark/results/figures/20261231-c4
+python3 -B benchmark/harness/serving_concurrency.py "$run" --output "$out"
+python3 -B benchmark/harness/serving_e2e.py "$run" --output "$out"
+```
+
+- `serving_plot.py` 按 `lanes=server_cap=4` 取实测，核对启动参数，从原始 replay、memory 和 server log
+  重算指标并与 `metrics.json` 比对。加 `--require-effective-four` 时，只要完成点的 `effective_cap` 不是 4 就拒绝绘图。
+  这仍然不是逐步测得的 batch。上述 24G Owner 中 SGLang 请求 `--max-running-requests 4`，日志报告 1。
+- `conc-c4.{png,pdf,csv}`：Owner 24G 四方指标；`timeline.csv` 是 SGLang 和 Pokemon 的逐请求记录。
+  时间线按 `trace % 4` 还原 client lane，最多显示前 90 s。`full` 右侧取整个 replay；`fast` 只计窗口内完成的请求，
+  不补画被截尾的请求。60 s 版本不是论文要求的 90 s 时间线加全程指标。
+- `new-e2e-c4.{png,pdf,csv}`：每组按同一 workload、tier 的 llama.cpp 归一化。CSV 保留完成点的原值；
+  四方不全标 `Incomplete`，分母为零或指标缺失标 `N/A`。队列推进后重跑即可，不推算、不跨 concurrency 选优。
+
 ## 论文图到采集脚本的核对表
 
-2026-12-31 只读核对 `../instinct-paper/` 的 `paper/main.tex`、`main.aux`、`eval_proposed.tex`、
+2026-12-31 10:27（UTC+8）只读核对 `../instinct-paper/` 的 `paper/main.tex`、`main.aux`、`eval_proposed.tex`、
 `eval_current_figs.tex` 及数据生成脚本。以下 `scripts/` 和 `data/` 均相对论文仓库。图号会变，以 label 为准。
 当前 `proposedtrue`：Fig. 14–21 是主评测，22–25 是追加的旧图。图表生成器不是采集器；
 `scripts/proposed_eval_figs.py` 中含投影规则，`data/figures/proposed_projection.csv` 的 479 行是**数值条目，不是 479 个 job**。
 此表仅做映射，不会自动更新论文数据或图。旧测量、推算值和示例数据均不能冒充新的实测值。
+
+**逐图入口核对**：此版 Fig. 14 和 17 有独立离线分析脚本，复用同一个 Matrix。Fig. 18、19、21 没有覆盖整张图的
+独立采集入口，只有分项实验和共享 `proposed_eval_figs.py` 中的函数。Fig. 20 的 `device_test.py` 是独立的单设备
+采集入口，跨设备汇总仍共用生成器。附加的 Fig. 22–25 都走共享 `eval_data.py`，没有一图一脚本。
 
 | Figure / label | 现有数据 → 生成链 | 需要的采集或复核 |
 |---|---|---|
@@ -209,16 +236,16 @@ GPU memory 之和，排除限容进程；后者从 `/proc/<pid>/smaps_rollup` �
 | 2–4 `kv`, `paging`, `radix` | `paper/main.tex` TikZ | 结构示意，无实测曲线 |
 | 5 `workload` | `freeinference_stats.py`、`single_vs_multi.py`、`freeinference_openings.py` → `fig1_life_agent.csv`、`fig1_life_multi.csv`、`fig1_open.csv` | 复核 FreeInference 与 Mooncake 统计；`token_lifetime.py` 的 chat 曲线不是当前 multi 曲线 |
 | 6–13 `pain`, `tree`, `def`, `story`, `pipe`, `compare`, `extent`, `fork` | `paper/main.tex` TikZ | 算法、示意尺寸和时间线，不用模拟 benchmark 值替换 |
-| 14 `conc` | `data/matrix/fa3-24g/`、`qwen38-pressure-vllm/`、`context-s4/` → `proposed_conc.tex` | 单点 24G A，保留 4 路前 90 s 的逐请求时间线与全程指标。旧 vLLM/llama.cpp 4 路有推算，另缺同口径 llama.cpp |
-| 15 `new-e2e`、Table 4 | `serving_matrix.py` → `summary.csv`；原图表 `proposed_f1.tex` | A/B/C × 24/48/80G × Pokemon、SGLang、vLLM、llama.cpp × 五档 concurrency，独立于 pressure |
-| 16 `new-pressure` | `serving_pressure.py`；旧链 `eval_data.py:sweet_spot` → `eval_gain*.csv` → `proposed_f3.tex` | 只在单独请求时采集 host on/off，fixed/sized 分开 |
-| 17 `new-scaling` | `eval_data.py:scaling_figure` → `eval_scale_{memory,lanes,context,sessions}.csv` → `proposed_f4.tex` | 除 VRAM、lanes 外还有 48G 的 8/16/32K context 和 8/16/32 tasks；需单变量扫描，不用 16 lanes 代替 16 tasks |
+| 14 `new-e2e`、Table 4 | `serving_matrix.py` → `serving_e2e.py`；原图表 `proposed_f1.tex` | A/B/C × 24/48/80G × Pokemon、SGLang、vLLM、llama.cpp × 五档 concurrency，绘图只取 4 |
+| 15 `new-pressure` | `serving_pressure.py`；旧链 `eval_data.py:sweet_spot` → `eval_gain*.csv` → `proposed_f3.tex` | 只在单独请求时采集 host on/off，fixed/sized 分开 |
+| 16 `new-scaling` | `eval_data.py:scaling_figure` → `eval_scale_{memory,lanes,context,sessions}.csv` → `proposed_f4.tex` | 除 VRAM、lanes 外还有 48G 的 8/16/32K context 和 8/16/32 tasks；需单变量扫描，不用 16 lanes 代替 16 tasks |
+| 17 `conc` | `serving_matrix.py` → `serving_concurrency.py`；原图 `proposed_conc.tex` | 24G A，四路 client，严格版本需额外检查四方 effective cap 和 full replay |
 | 18 `new-designs` | `eval_steps.csv`、`fa3-24g/*.counters.txt`、`eval_scale_siblings.csv` → `proposed_f5.tex` | 分别补 none/whole/block、write-through/dual/preclean（旧 gap 0.5 s）、`fanout.py` 2/4/8 siblings、100K shared-prefix kernel 1/2/4/8；后者当前是估算 |
 | 19 `new-waterfall` | `data/matrix/share/24g`、`data/replay-cap/24g` → `proposed_eval_figs.py:waterfall` → `proposed_f6.tex` | 逐步加入 host blocks、kernels、F16 KV，另测 llama.cpp；不要用最终快路径代替各步 |
 | 20 `devices` | `device_bundle.py` / `device_test.py` → `data/device/` → `proposed_devices.tex` | portable build，H800 cap 12G/24G 和真实 4090/5090 分开；后两项旧图为推算 |
 | 21 `new-models` | `device_test.py`、`matrix.py:additional_jobs`、`fa3-24g/` → `proposed_f7.tex` | 固定场景跨模型需独立计划。旧图混用 Qwen3.8-27B 24G、Qwen3.5-9B 12G、Mistral 24B 24/48G，Llama 3.1 8B 12G 为推算；未发现覆盖全部模型的统一固定场景入口 |
-| 22 `e2e` | `eval_data.py:end_to_end_figure` → `eval_serving_*.csv`、`eval_metrics.tex` | 对应 Fig. 15 旧版，需同协议的 llama.cpp 数据 |
-| 23 `scaling` | `eval_gain*.csv`、`eval_scale_*.csv` | 对应 Fig. 16–17，另有 no-host 对照 |
+| 22 `e2e` | `eval_data.py:end_to_end_figure` → `eval_serving_*.csv`、`eval_metrics.tex` | 对应 `new-e2e` 旧版，需同协议的 llama.cpp 数据 |
+| 23 `scaling` | `eval_gain*.csv`、`eval_scale_*.csv` | 对应 `new-pressure` 和 `new-scaling`，另有 no-host 对照 |
 | 24 `shares` | `matrix.py` 的 `share` 和 replay-cap → `eval_data.py:share_cube` → `eval_shares.tex` | 3 个开关全部 8 种组合做 Shapley；不是 Fig. 19 的顺序差值 |
 | 25 `mech` | `engine_bench.sh` → `fanout.py`、`single_stream.py`；另读 `eval_steps.csv` | 复核 host 粒度、8K 共享前缀 fanout、单请求 prefill/decode。siblings 的 llama.cpp 列对应 `fanout-split-nohostcache.json`，off/on 对应 `fanout.json` 的 paged ± dedup |
 
