@@ -874,18 +874,19 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
 
 // The sm_86 Q4_0 prefill tile on the int8 tensor pipe: two
 // mma.sync.m16n8k32 s8 instructions per 32-value unit and per 16-row group
-// cover 32 output rows x 16 tokens per warp. The unit's Q4_0 nibbles become
+// cover 32 output rows x 32 tokens per warp. The unit's Q4_0 nibbles become
 // signed int8 in the A fragment, the q8 workspace supplies the B fragment
 // directly, and the per-32-block weight and activation scales multiply each
 // int32 dot in registers before the f32 accumulate (no shared round trip).
 // The fragment layout was probed on sm_86 (08 section 10(c)): with
 // g = lane >> 2 and t = lane & 3, A carries rows g and g + 8 at k = 4t and
 // 16 + 4t, B carries column g at the same k spans, and C carries rows g,
-// g + 8 at columns 2t and 2t + 1. The second 16-row group reuses the same B
-// fragments and activation scales, so the activation read and its scale
-// stream are amortized over 32 output rows.
+// g + 8 at columns 2t and 2t + 1. The second 16-row group reuses the same
+// four B halves and activation scales, so one weight block load feeds four
+// m16n8 tiles: the weight sector stream per token is halved against the
+// 16-token tile.
 constexpr int kMmaRows = 32;
-constexpr int kMmaTokens = 16;
+constexpr int kMmaTokens = 32;
 constexpr int kMmaWarps = 2;
 constexpr int kMmaRowsPerBlock = kMmaRows * kMmaWarps;
 constexpr int kBlocksPerSmMma = 2;
@@ -970,32 +971,29 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         blk[r] = weight +
                  static_cast<std::size_t>(min(rows[r], out_dim - 1)) * row_bytes;
     }
-    // B fragment column g is token token_base + g for the first mma and
-    // token_base + 8 + g for the second; activation scales are indexed by the
-    // output columns 2t / 2t + 1 instead. A partial last tile clamps these
-    // loads to the last valid row because its columns are not stored.
-    const int b_tok0 = min(token_base + g, seq - 1);
-    const int b_tok1 = min(token_base + 8 + g, seq - 1);
-    const int8_t* act0 = xq + static_cast<std::size_t>(b_tok0) * in_dim +
-                         q8_lane_offset(t);
-    const int8_t* act1 = xq + static_cast<std::size_t>(b_tok1) * in_dim +
-                         q8_lane_offset(t);
-    const float* scale0 =
-        xscale + static_cast<std::size_t>(min(token_base + 2 * t, seq - 1)) *
-                     units;
-    const float* scale1 =
-        xscale + static_cast<std::size_t>(min(token_base + 2 * t + 1, seq - 1)) *
-                     units;
-    const float* scale2 =
-        xscale + static_cast<std::size_t>(min(token_base + 8 + 2 * t, seq - 1)) *
-                     units;
-    const float* scale3 =
-        xscale +
-        static_cast<std::size_t>(min(token_base + 8 + 2 * t + 1, seq - 1)) *
-            units;
-    // Two 16-row groups, each with two m16n8 tiles (tokens 0..15): acc[grp]
-    // [nil][4] holds C's (row g, g+8) x (col 2t, 2t+1) for token halves 0 and 8.
-    float acc[2][2][4] = {};
+    // B fragment column g is token token_base + 8*half + g for half 0..3
+    // (four m16n8 tiles); activation scales are indexed by the output columns
+    // 8*half + 2t and +1 instead. A partial last tile clamps these loads to
+    // the last valid row because its columns are not stored.
+    const int8_t* act[4];
+    const float* scale[4][2];
+#pragma unroll
+    for (int half = 0; half < 4; ++half) {
+        const int b_tok = min(token_base + 8 * half + g, seq - 1);
+        act[half] = xq + static_cast<std::size_t>(b_tok) * in_dim +
+                    q8_lane_offset(t);
+        scale[half][0] =
+            xscale + static_cast<std::size_t>(
+                         min(token_base + 8 * half + 2 * t, seq - 1)) *
+                         units;
+        scale[half][1] =
+            xscale + static_cast<std::size_t>(
+                         min(token_base + 8 * half + 2 * t + 1, seq - 1)) *
+                         units;
+    }
+    // Two 16-row groups, each with four m16n8 tiles (tokens 0..31): acc[grp]
+    // [half][4] holds C's (row g, g+8) x (col 2t, 2t+1) for token half.
+    float acc[2][4][4] = {};
     // A row's blocks stride 18 bytes (2 mod 4), so the 4-byte qs span at
     // blk + 2 + 4t alternates between one word load and the 16-bit pair every
     // unit. Rows g and g+8 have the same parity, so the whole warp shares one
@@ -1013,48 +1011,42 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
                    dw0[0], dw1[0]);
         mma_load_a(blk[2], blk[3], t, aligned, a0[1], a1[1], a2[1], a3[1],
                    dw0[1], dw1[1]);
-        const int2 b0 = *reinterpret_cast<const int2*>(act0);
-        const int2 b1 = *reinterpret_cast<const int2*>(act1);
-        const float s0 = *scale0;
-        const float s1 = *scale1;
-        const float s2 = *scale2;
-        const float s3 = *scale3;
+        int2 b[4];
 #pragma unroll
-        for (int grp = 0; grp < 2; ++grp) {
-            int d0;
-            int d1;
-            int d2;
-            int d3;
-            mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp], a3[grp],
-                            b0.x, b0.y);
-            acc[grp][0][0] = fmaf(static_cast<float>(d0), dw0[grp] * s0,
-                                  acc[grp][0][0]);
-            acc[grp][0][1] = fmaf(static_cast<float>(d1), dw0[grp] * s1,
-                                  acc[grp][0][1]);
-            acc[grp][0][2] = fmaf(static_cast<float>(d2), dw1[grp] * s0,
-                                  acc[grp][0][2]);
-            acc[grp][0][3] = fmaf(static_cast<float>(d3), dw1[grp] * s1,
-                                  acc[grp][0][3]);
-            mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp], a3[grp],
-                            b1.x, b1.y);
-            acc[grp][1][0] = fmaf(static_cast<float>(d0), dw0[grp] * s2,
-                                  acc[grp][1][0]);
-            acc[grp][1][1] = fmaf(static_cast<float>(d1), dw0[grp] * s3,
-                                  acc[grp][1][1]);
-            acc[grp][1][2] = fmaf(static_cast<float>(d2), dw1[grp] * s2,
-                                  acc[grp][1][2]);
-            acc[grp][1][3] = fmaf(static_cast<float>(d3), dw1[grp] * s3,
-                                  acc[grp][1][3]);
+        for (int half = 0; half < 4; ++half) {
+            b[half] = *reinterpret_cast<const int2*>(act[half]);
+        }
+#pragma unroll
+        for (int half = 0; half < 4; ++half) {
+            const float s0 = *scale[half][0];
+            const float s1 = *scale[half][1];
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                int d0;
+                int d1;
+                int d2;
+                int d3;
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0[grp], a1[grp], a2[grp],
+                                a3[grp], b[half].x, b[half].y);
+                acc[grp][half][0] = fmaf(static_cast<float>(d0), dw0[grp] * s0,
+                                         acc[grp][half][0]);
+                acc[grp][half][1] = fmaf(static_cast<float>(d1), dw0[grp] * s1,
+                                         acc[grp][half][1]);
+                acc[grp][half][2] = fmaf(static_cast<float>(d2), dw1[grp] * s0,
+                                         acc[grp][half][2]);
+                acc[grp][half][3] = fmaf(static_cast<float>(d3), dw1[grp] * s1,
+                                         acc[grp][half][3]);
+            }
         }
         aligned = !aligned;
 #pragma unroll
         for (int r = 0; r < 4; ++r) blk[r] += Q4_0Block::kBytes;
-        act0 += Q4_0Block::kSize;
-        act1 += Q4_0Block::kSize;
-        scale0 += 1;
-        scale1 += 1;
-        scale2 += 1;
-        scale3 += 1;
+#pragma unroll
+        for (int half = 0; half < 4; ++half) {
+            act[half] += Q4_0Block::kSize;
+            scale[half][0] += 1;
+            scale[half][1] += 1;
+        }
     }
     const auto store = [&](int row, int col, float value) {
         if (row >= out_dim || col >= seq) return;
@@ -1063,19 +1055,18 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
         store_epilogue(value, index, row, epilogue, y);
     };
     const int col0 = token_base + 2 * t;
-    const int col1 = col0 + 1;
 #pragma unroll
     for (int grp = 0; grp < 2; ++grp) {
         const int r0 = rows[2 * grp];
         const int r1 = rows[2 * grp + 1];
-        store(r0, col0, acc[grp][0][0]);
-        store(r0, col1, acc[grp][0][1]);
-        store(r1, col0, acc[grp][0][2]);
-        store(r1, col1, acc[grp][0][3]);
-        store(r0, col0 + 8, acc[grp][1][0]);
-        store(r0, col1 + 8, acc[grp][1][1]);
-        store(r1, col0 + 8, acc[grp][1][2]);
-        store(r1, col1 + 8, acc[grp][1][3]);
+#pragma unroll
+        for (int half = 0; half < 4; ++half) {
+            const int base = col0 + 8 * half;
+            store(r0, base, acc[grp][half][0]);
+            store(r0, base + 1, acc[grp][half][1]);
+            store(r1, base, acc[grp][half][2]);
+            store(r1, base + 1, acc[grp][half][3]);
+        }
     }
     chain_trigger();
 }
