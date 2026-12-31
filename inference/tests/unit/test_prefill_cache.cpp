@@ -292,6 +292,19 @@ void check_reload_survives_an_eviction_it_causes() {
     CHECK(hit != nullptr && state_of(model, hit) == p1);
 }
 
+void check_evict_one_spares_only_the_held_source() {
+    FakeModel model;
+    Cache cache(1000, 8);
+    const auto old = seq(100, 8), fresh = seq(200, 8);
+    store(&cache, model, old);
+    store(&cache, model, fresh);
+    CHECK(cache.find(old.data(), 8, true) != nullptr);  // held: a caller clones it
+    CHECK(cache.evict_one() && !cache.evict_one());     // only `fresh` may go
+    CHECK(cache.entries() == 1);
+    cache.release_held();
+    CHECK(cache.evict_one() && cache.entries() == 0);  // the newest one too
+}
+
 void check_exact_ok_false_only_serves_longer_requests() {
     FakeModel model;
     Cache cache(1000, 8);
@@ -610,6 +623,7 @@ int main() {
     check_host_budget_drops_the_oldest_parked_entry();
     check_over_budget_test_replaces_the_token_count();
     check_reload_survives_an_eviction_it_causes();
+    check_evict_one_spares_only_the_held_source();
     check_exact_ok_false_only_serves_longer_requests();
     check_duplicate_store_keeps_one_entry();
     check_shared_prefix_len();

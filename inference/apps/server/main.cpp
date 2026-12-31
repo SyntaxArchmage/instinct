@@ -756,6 +756,7 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
             }
             *outcome = instinct::frontend::PrefillOutcome::Complete;
             acquired.reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
+            cache->hold(stored);
             return stored;
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
@@ -774,6 +775,7 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         if (error != nullptr) *error = "prompt does not fit cache";
         return nullptr;
     }
+    cache->hold(stored);
     return stored;
 }
 
@@ -1807,6 +1809,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         const auto admitted = driver.submit(
             entry.request, &error,
             {found.session, query.samples});
+        cache.release_held();
         entry.acquire_ns = instinct::frontend::elapsed_ns(started);
         if (!admitted) {
             // The queue took it but the pool would not: the task still has to
@@ -1907,6 +1910,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                       std::move(active), server_stopping, task.deadline, &cache,
                       queue_ns);
         }
+        cache.release_held();
         task.writer->finish();
     };
 
@@ -2164,7 +2168,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             try {
                 // max_batch == 1 keeps the serial step() path; a larger cap
                 // hands out a scheduler group and runs one decode_batch.
-                const auto event = driver.run(&done);
+                // Not read here: a session that fails records the model's
+                // reason in it rather than a generic fallback.
+                std::string step_error;
+                const auto event = driver.run(&done, &step_error);
                 // Unreachable: an admitted sequence always has work, so the
                 // driver always hands one out.
                 if (event == InterleavedEvent::Idle) {

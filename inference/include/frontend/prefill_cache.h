@@ -216,6 +216,7 @@ public:
         }
         if (hit == entries_.end()) return nullptr;
         touch(hit);
+        held_ = &hit->session;
         *length = static_cast<int>(best);
         return &hit->session;
     }
@@ -225,6 +226,7 @@ public:
     // lookup is a miss.
     const Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
+        held_ = nullptr;
         if (prompt_len <= 0) return nullptr;
         const auto length = static_cast<std::size_t>(prompt_len);
         auto found = index_.find(trie_.longest_prefix(prompt, length, allow_prefix));
@@ -245,6 +247,7 @@ public:
             hit->prefetched = false;
             ++prefetch_hits_;
         }
+        held_ = &hit->session;
         return &hit->session;
     }
 
@@ -379,12 +382,20 @@ public:
         shed_device(prompt_len, nullptr);
     }
 
+    // The source a caller is cloning from: find() and find_approximate() hold
+    // what they return, hold() names a session store() returned. evict_one()
+    // leaves it alone until release_held() or the next find().
+    void hold(const Session<ModelT>* source) { held_ = source; }
+    void release_held() { held_ = nullptr; }
+
     // Releases the least recently used device entry, parking it when the host
-    // tier allows, so a model short of device memory can continue. The most
-    // recently used entry stays: a caller may be cloning from it.
+    // tier allows, so a model short of device memory can continue. Only the
+    // held source stays: admission does not count cached blocks, so every other
+    // entry, the newest included, has to be reclaimable.
     bool evict_one() {
-        const Iter victim = first_resident();
-        if (victim == entries_.end() || std::next(victim) == entries_.end()) return false;
+        const Iter victim = oldest_unpinned(
+            [this](const Entry& e) { return !e.image && &e.session != held_; });
+        if (victim == entries_.end()) return false;
         release(victim, nullptr);
         return true;
     }
@@ -546,6 +557,7 @@ private:
     // Removes an entry from the list, the trie, and the counters.
     void drop(Iter it) {
         ++generation_;
+        if (&it->session == held_) held_ = nullptr;
         forget_clean(*it);
         const std::size_t length = it->prompt.size();
         trie_.erase(it->prompt.data(), length, it->id);
@@ -673,6 +685,7 @@ private:
     std::uint64_t preclean_full_at_ = 0;
     std::function<bool()> host_over_;
     const Entry* reloading_ = nullptr;
+    const Session<ModelT>* held_ = nullptr;
     std::size_t evictions_ = 0;
     std::size_t demotions_ = 0;
     std::size_t promotions_ = 0;
