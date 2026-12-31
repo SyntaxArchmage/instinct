@@ -891,6 +891,17 @@ constexpr int kMmaWarps = 2;
 constexpr int kMmaRowsPerBlock = kMmaRows * kMmaWarps;
 constexpr int kBlocksPerSmMma = 2;
 constexpr int kMaxMmaSeq = kMaxGridY * kMmaTokens;
+// K-chunk staging granularity: 8 Q4_0 units (256 values) of a warp's 32
+// weight rows, 144 bytes per row (8 blocks x 18 bytes), copied by the warp
+// with coalesced 16-byte loads into a per-warp shared tile and read back from
+// shared for the mma loop. The weight scale stays folded into the f32
+// accumulator in registers; the staging only changes where the qs bytes come
+// from within a unit.
+constexpr int kMmaChunkUnits = 8;
+constexpr int kMmaChunkRowBytes = kMmaChunkUnits * Q4_0Block::kBytes;
+constexpr int kMmaChunkSegments = kMmaChunkRowBytes / 16;  // 9
+static_assert(kMmaChunkRowBytes % 16 == 0,
+              "a staged row span must be whole 16-byte segments");
 
 __device__ __forceinline__ void mma_m16n8k32_s8(int& d0, int& d1, int& d2,
                                                 int& d3, int a0, int a1, int a2,
@@ -915,7 +926,8 @@ __device__ __forceinline__ void mma_m16n8k32_s8(int& d0, int& d1, int& d2,
 // One 16-row group's unit: loads the row pair and returns the packed A
 // fragments. The lane's 4-byte qs span sits at byte 2 + 4t of the 18-byte
 // block, so a block starting at a 4-byte-aligned address loads as one word
-// and the unaligned parity keeps load_q4_span's 16-bit pair.
+// and the unaligned parity keeps load_q4_span's 16-bit pair. The same helper
+// serves the global fallback path and the staged shared tile.
 __device__ __forceinline__ void mma_load_a(const std::uint8_t* blk0,
                                            const std::uint8_t* blk1, int t,
                                            bool aligned, int& a0, int& a1,
@@ -965,11 +977,12 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
     // Two 16-row groups: rows [r, r+16) and [r+16, r+32) per lane pair.
     const int rows[4] = {block_row + g,         block_row + g + 8,
                          block_row + 16 + g,    block_row + 24 + g};
-    const std::uint8_t* blk[4];
+    // Row offsets inside this warp's 32-row block (clamped for the last
+    // partial block), shared by the staged copy and the direct path.
+    int row_off[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        blk[r] = weight +
-                 static_cast<std::size_t>(min(rows[r], out_dim - 1)) * row_bytes;
+        row_off[r] = min(rows[r], out_dim - 1) - block_row;
     }
     // B fragment column g is token token_base + 8*half + g for half 0..3
     // (four m16n8 tiles); activation scales are indexed by the output columns
@@ -994,23 +1007,11 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
     // Two 16-row groups, each with four m16n8 tiles (tokens 0..31): acc[grp]
     // [half][4] holds C's (row g, g+8) x (col 2t, 2t+1) for token half.
     float acc[2][4][4] = {};
-    // A row's blocks stride 18 bytes (2 mod 4), so the 4-byte qs span at
-    // blk + 2 + 4t alternates between one word load and the 16-bit pair every
-    // unit. Rows g and g+8 have the same parity, so the whole warp shares one
-    // alignment flag.
-    bool aligned =
-        (reinterpret_cast<std::uintptr_t>(blk[0] + 2) & 3u) == 0;
-    for (int unit = 0; unit < units; ++unit) {
-        int a0[2];
-        int a1[2];
-        int a2[2];
-        int a3[2];
-        float dw0[2];
-        float dw1[2];
-        mma_load_a(blk[0], blk[1], t, aligned, a0[0], a1[0], a2[0], a3[0],
-                   dw0[0], dw1[0]);
-        mma_load_a(blk[2], blk[3], t, aligned, a0[1], a1[1], a2[1], a3[1],
-                   dw0[1], dw1[1]);
+    // The mma block of one unit: consume the lane's four activation halves and
+    // scales, fold each per-32-block weight scale into the f32 accumulator in
+    // registers, and advance the token streams by one unit.
+    const auto accumulate = [&](int a0[2], int a1[2], int a2[2], int a3[2],
+                                const float dw0[2], const float dw1[2]) {
         int2 b[4];
 #pragma unroll
         for (int half = 0; half < 4; ++half) {
@@ -1038,14 +1039,103 @@ __global__ void __launch_bounds__(kMmaWarps * 32, MinBlocks)
                                          acc[grp][half][3]);
             }
         }
-        aligned = !aligned;
-#pragma unroll
-        for (int r = 0; r < 4; ++r) blk[r] += Q4_0Block::kBytes;
 #pragma unroll
         for (int half = 0; half < 4; ++half) {
             act[half] += Q4_0Block::kSize;
             scale[half][0] += 1;
             scale[half][1] += 1;
+        }
+    };
+    // Staging is legal when the row stride keeps every chunk 16-byte aligned
+    // (units % 8 == 0) and the weight buffer itself is 16-byte aligned; other
+    // shapes keep the direct global path below.
+    const bool staged =
+        units % kMmaChunkUnits == 0 &&
+        (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0;
+    if (staged) {
+        // Per-warp tile of this chunk's 32 rows, 144 bytes each (the 18-byte
+        // block layout keeps the lane's qs span and its f16 scale in one
+        // contiguous block; rows are 4-byte aligned and the 36-word row stride
+        // makes the 32 lanes' shared reads bank-conflict-free: row g's bank is
+        // 4g + const, distinct across g and t).
+        __shared__ alignas(16) std::uint8_t tile[kMmaWarps][kMmaRows]
+                                                  [kMmaChunkRowBytes];
+        std::uint8_t* warp_tile = tile[warp][0];
+        for (int base_unit = 0; base_unit < units;
+             base_unit += kMmaChunkUnits) {
+            // Wait for the previous chunk's reads before refilling the tile,
+            // then copy 32 rows x 9 16-byte segments: consecutive lanes cover
+            // consecutive segments of a row, so each row's 144-byte span is
+            // read coalesced.
+            __syncwarp();
+            const int chunk_offset = base_unit * Q4_0Block::kBytes;
+#pragma unroll
+            for (int iter = 0; iter < kMmaChunkSegments; ++iter) {
+                const int idx = iter * 32 + lane;
+                const int tile_row = idx / kMmaChunkSegments;
+                const int seg = idx - tile_row * kMmaChunkSegments;
+                const int grow = min(block_row + tile_row, out_dim - 1);
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    weight + static_cast<std::size_t>(grow) * row_bytes +
+                    chunk_offset + seg * 16);
+                *reinterpret_cast<uint4*>(
+                    warp_tile + tile_row * kMmaChunkRowBytes + seg * 16) = v;
+            }
+            __syncwarp();
+            for (int ci = 0; ci < kMmaChunkUnits; ++ci) {
+                const std::uint8_t* sp[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    sp[r] = warp_tile + row_off[r] * kMmaChunkRowBytes +
+                            ci * Q4_0Block::kBytes;
+                }
+                int a0[2];
+                int a1[2];
+                int a2[2];
+                int a3[2];
+                float dw0[2];
+                float dw1[2];
+                // Chunk units alternate the 4-byte alignment of the qs span
+                // (18 = 2 mod 4); an 8-unit chunk starts on the unaligned
+                // parity, so odd units use the single word load.
+                const bool aligned = (ci & 1) != 0;
+                mma_load_a(sp[0], sp[1], t, aligned, a0[0], a1[0], a2[0],
+                           a3[0], dw0[0], dw1[0]);
+                mma_load_a(sp[2], sp[3], t, aligned, a0[1], a1[1], a2[1],
+                           a3[1], dw0[1], dw1[1]);
+                accumulate(a0, a1, a2, a3, dw0, dw1);
+            }
+        }
+    } else {
+        // Direct global path for shapes the staging alignment gate rejects.
+        // A row's blocks stride 18 bytes (2 mod 4), so the 4-byte qs span at
+        // blk + 2 + 4t alternates between one word load and the 16-bit pair
+        // every unit. Rows g and g+8 have the same parity, so the whole warp
+        // shares one alignment flag.
+        const std::uint8_t* blk[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            blk[r] = weight +
+                     static_cast<std::size_t>(block_row + row_off[r]) *
+                         row_bytes;
+        }
+        bool aligned =
+            (reinterpret_cast<std::uintptr_t>(blk[0] + 2) & 3u) == 0;
+        for (int unit = 0; unit < units; ++unit) {
+            int a0[2];
+            int a1[2];
+            int a2[2];
+            int a3[2];
+            float dw0[2];
+            float dw1[2];
+            mma_load_a(blk[0], blk[1], t, aligned, a0[0], a1[0], a2[0], a3[0],
+                       dw0[0], dw1[0]);
+            mma_load_a(blk[2], blk[3], t, aligned, a0[1], a1[1], a2[1], a3[1],
+                       dw0[1], dw1[1]);
+            accumulate(a0, a1, a2, a3, dw0, dw1);
+            aligned = !aligned;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) blk[r] += Q4_0Block::kBytes;
         }
     }
     const auto store = [&](int row, int col, float value) {
