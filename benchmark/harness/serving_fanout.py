@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Figure "new-designs" (c): time to finish 2, 4, 8 sibling requests that share an 8K-token prefix.
 
-Runs instinct-paper/scripts/fanout.py with the plotted arms: llama.cpp with split slots and no host
+Runs serving_lib/fanout.py with the plotted arms: llama.cpp with split slots and no host
 cache, Pokemon without and with waiting ("instinct-paged", "instinct-paged+dedup").
 """
 

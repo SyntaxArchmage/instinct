@@ -23,18 +23,18 @@ from cache_retention_gpu import file_sha256, snapshot
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RESULTS = ROOT / 'benchmark/results'
-SCRIPTS = ROOT.parent / 'instinct-paper/scripts'
-PRIVATE = ROOT.parent / 'instinct-paper-private'
-DIAG = PRIVATE / 'diag/sglang-gap-persistent/pinned-pool-validation'
+SCRIPTS = HERE / 'serving_lib'   # replay, VRAM limit, metrics and framework shims
+# Inputs that are not in git: framework venvs, INT4 weights, the FreeInference fixture.
+INPUTS = Path(os.environ.get('SERVING_INPUTS', ROOT / 'var'))
 BUILD = ROOT / 'var/defaults/croq'
 MODEL = 'Qwen3.8-27B'
 GGUF = ROOT / 'var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf'
-INT4 = PRIVATE / 'models/RedHatAI/Qwen3.8-27B-INT4-kv16'
+INT4 = INPUTS / 'models/RedHatAI/Qwen3.8-27B-INT4-kv16'
 SERVERS = {'instinct': BUILD / 'inference/instinct-server',
-           'sglang': PRIVATE / 'envs/sglang/bin/sglang', 'vllm': PRIVATE / 'envs/vllm/bin/vllm',
+           'sglang': INPUTS / 'envs/sglang/bin/sglang', 'vllm': INPUTS / 'envs/vllm/bin/vllm',
            'llama': ROOT / 'var/llama-build/bin/llama-server'}
 LLAMA_TOKENS = {24: 98304, 32: 225280, 40: 360448, 48: 491520, 64: 753664, 80: 917504}
-TRACES = {'owner': PRIVATE / 'traj.jsonl', 'freeinference': PRIVATE / 'freeinference.jsonl',
+TRACES = {'owner': ROOT / 'benchmark/data/workload_a/traj.jsonl', 'freeinference': INPUTS / 'freeinference.jsonl',
           'agentx': ROOT / 'benchmark/data/agentx/traces.jsonl'}
 TIERS = {
     24: (24564, 3584, 12),
@@ -132,10 +132,10 @@ def manifest(jobs):
     if {'instinct', 'llama'} & set(engines):
         paths.append(GGUF)
     if {'sglang', 'vllm'} & set(engines):
-        paths.extend([DIAG / 'nopdl_shim/sitecustomize.py', SCRIPTS / 'shims/sitecustomize.py',
+        paths.extend([SCRIPTS / 'nopdl_shim/sitecustomize.py', SCRIPTS / 'shims/sitecustomize.py',
                       INT4 / 'config.json', INT4 / 'model.safetensors'])
     if 'sglang' in engines:
-        paths.append(DIAG / 'verify_sglang_host_budget.py')
+        paths.append(SCRIPTS / 'verify_sglang_host_budget.py')
     return dict(jobs=jobs, env=PLAIN, kv=KV, sha256={str(path): file_sha256(path) for path in paths})
 
 
@@ -188,7 +188,7 @@ def worker():
         def Popen(self, command, **kwargs):
             if engine in ('sglang', 'vllm'):
                 env = kwargs['env']
-                env['PYTHONPATH'] = str(DIAG / 'nopdl_shim') + os.pathsep + env.get('PYTHONPATH', '')
+                env['PYTHONPATH'] = str(SCRIPTS / 'nopdl_shim') + os.pathsep + env.get('PYTHONPATH', '')
             process = subprocess.Popen(command, **kwargs)
             save(folder / 'server.json', dict(pid=process.pid, command=command, log=kwargs['stdout'].name))
             return process
@@ -570,7 +570,7 @@ def run(args, suite, jobs):
             print(f"{label(job)}  {job['limit_mib']} MiB  {job['sessions']}x{job['turns']}  window={job['window']}{duration}")
         return 0
     sys.dont_write_bytecode = True
-    sys.path.extend([str(SCRIPTS), str(DIAG)])
+    sys.path.append(str(SCRIPTS))
     if not set(args.gpus) <= snapshot().keys():
         raise SystemExit('Unknown GPU index')
     root.mkdir(parents=True, exist_ok=True)

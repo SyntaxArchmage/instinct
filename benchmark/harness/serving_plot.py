@@ -27,7 +27,7 @@ def arguments(description):
 
 
 def load(args, workloads, tiers):
-    sys.path.extend([str(serving.SCRIPTS), str(serving.DIAG)])
+    sys.path.append(str(serving.SCRIPTS))
     with (args.run / 'summary.csv').open(newline='') as stream:
         rows = {row['job']: row for row in csv.DictReader(stream)}
     cells = {}

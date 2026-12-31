@@ -101,18 +101,18 @@ python3 -B benchmark/harness/serving_matrix.py --tag full-r1
 
 ## 执行条件
 
-运行需要 Linux `/proc`、`nvidia-smi`、CUDA、两张 H800 PCIe（也可显式只选一卡）和本机的以下输入。
-脚本只读相邻仓库的输入，**不调用论文的 campaign、作图或写回命令**。
+运行需要 Linux `/proc`、`nvidia-smi`、CUDA、两张 H800 PCIe（也可显式只选一卡）和以下输入。
+依赖安装和数据准备见根目录 [`POKEMON_GUIDE.md`](../../POKEMON_GUIDE.md)。`SERVING_INPUTS` 可把后三类输入放到 `var/` 以外。
 
 | 输入 | 位置（相对 `instinct/`） |
 |---|---|
 | Pokemon Release server、CMake cache | `var/defaults/croq/inference/instinct-server`、`var/defaults/croq/CMakeCache.txt` |
 | Pokemon 权重 | `var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf` |
-| SGLang / vLLM 权重和环境 | `../instinct-paper-private/models/RedHatAI/Qwen3.8-27B-INT4-kv16/`、`../instinct-paper-private/envs/{sglang,vllm}/` |
 | llama.cpp | `var/llama-build/bin/llama-server`，与 Pokemon 共用 GGUF |
-| Replay、限容、指标 | `../instinct-paper/scripts/{replay,vram_cap,metrics}.py`、本目录 `agentx_replay.py` 和 `bench.py` |
-| PDL shim、SGLang host pool 校验 | `../instinct-paper-private/diag/sglang-gap-persistent/pinned-pool-validation/{nopdl_shim,verify_sglang_host_budget.py}` 及 `../instinct-paper/scripts/shims/` |
-| Owner、FreeInference、AgentX | `../instinct-paper-private/traj.jsonl`、`../instinct-paper-private/freeinference.jsonl`、`benchmark/data/agentx/traces.jsonl` |
+| Replay、限容、指标、shim、SGLang host pool 校验 | 本目录 `serving_lib/`、`agentx_replay.py`、`bench.py` |
+| Owner、AgentX | `benchmark/data/workload_a/traj.jsonl`、`benchmark/data/agentx/traces.jsonl` |
+| SGLang / vLLM 权重和环境 | `var/models/RedHatAI/Qwen3.8-27B-INT4-kv16/`、`var/envs/{sglang,vllm}/` |
+| FreeInference | `var/freeinference.jsonl` |
 
 ### VRAM tiers
 
